@@ -56,6 +56,33 @@ _MAX_RETRY = 5        # 同一批事件最多重试次数，超过即放弃并�
 _WRITABLE_TTL = 2.0   # writable 探针结果缓存秒数（避免每次写闸门都开文件）
 
 
+def _redact_text(text: str) -> str:
+    """脱敏一段审计文本（密码/Token/Cookie/表单/JSON 形态）。"""
+    try:
+        from core.session.redact import redact
+
+        return redact(text)
+    except Exception:  # noqa: BLE001 —— 脱敏是增强，失败不得阻断审计
+        return text
+
+
+def _redact_extra(extra: dict[str, Any]) -> dict[str, Any]:
+    """递归脱敏 extra 里的字符串值（§10.5：Token/Cookie/Secret 不落盘）。"""
+    def walk(v: Any) -> Any:
+        if isinstance(v, str):
+            return _redact_text(v)
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [walk(x) for x in v]
+        return v
+
+    try:
+        return walk(dict(extra))
+    except Exception:  # noqa: BLE001
+        return dict(extra)
+
+
 class PolicyAudit:
     """策略事件审计器。所有调用都是兜底安全的。"""
 
@@ -100,13 +127,22 @@ class PolicyAudit:
         reason: str = "",
         extra: dict[str, Any] | None = None,
     ) -> bool:
-        """记一条事件。event: allow | deny | review | approval | error | warn。
+        """记一条事件。event: allow | deny | review | approval | error | warn
+        | asset（API 资产变更，totals.md §10.2）| asset_request（资产请求
+        构造留痕，§10.3）| ledger（对象生命周期台账变更，§10.4）。
+
+        **先脱敏后落盘（§10.5）**：reason 与 extra 里的字符串值过
+        :func:`core.session.redact`——密码/Token/Cookie/Secret 不进审计
+        文件（与历史归档同一套规则，不留第二份明文）。
 
         返回是否**成功持久化**（True = 已写进 JSONL）。调用方据此执行
         P1-⑤ 分流：写操作/审批在 False 时必须拒绝执行。
         """
         if not self.enabled:
             return False
+        reason = _redact_text(reason or "")
+        if extra is not None:
+            extra = _redact_extra(extra)
         entry: dict[str, Any] = {
             "ts": round(time.time(), 3),
             "event": event,
@@ -114,7 +150,7 @@ class PolicyAudit:
             "level": level,
             "decision": decision,
             "category": category,
-            "url": (url or "")[:300],
+            "url": _redact_text(url or "")[:300],
             "target_id": target_id,
             "run_id": run_id,
             "reason": (reason or "")[:500],
@@ -149,6 +185,72 @@ class PolicyAudit:
                 self.dropped += 1
             self._fail_streak = 0
         return False
+
+    # ── 资产与台账事件（totals.md §10.2 / §10.4）────────────────────
+    def log_asset_change(self, asset: Any, change_type: str,
+                         *, target_id: str = "") -> bool:
+        """API 资产变更审计（§10.2）。
+
+        ``change_type``: NEW | UPDATED | CONFLICT | DISABLED。
+        ``asset`` 是 ``core.state.models.Asset``（鸭子类型：有 asset_id /
+        method / path / normalized_path / source / confidence / schema_hash /
+        discovered_at 字段即可）。
+        """
+        extra = {
+            "change_type": change_type,
+            "asset_id": str(getattr(asset, "asset_id", "") or ""),
+            "discovery_source": str(getattr(asset, "source", "") or ""),
+            "method": str(getattr(asset, "method", "") or ""),
+            "path": str(getattr(asset, "path", "") or ""),
+            "normalized_path": str(getattr(asset, "normalized_path", "") or ""),
+            "discovered_at": getattr(asset, "discovered_at", 0.0),
+            "confidence": str(getattr(asset, "confidence", "") or ""),
+            "schema_hash": str(getattr(asset, "schema_hash", "") or ""),
+            "status": str(getattr(asset, "status", "") or ""),
+        }
+        return self.log(
+            "asset",
+            command=str(getattr(asset, "method", "") or ""),
+            url=str(getattr(asset, "path", "") or ""),
+            target_id=target_id or str(getattr(asset, "target_id", "") or ""),
+            reason=f"API 资产变更：{change_type}",
+            extra=extra,
+        )
+
+    def log_asset_request(
+        self, *, method: str, url: str, asset_id: str = "",
+        template_id: str = "", object_id: str = "",
+        target_id: str = "", run_id: str = "", identity: str = "",
+    ) -> bool:
+        """资产感知请求的构造留痕（§10.3；请求内容指纹复用台账实现）。"""
+        from policy.test_transaction import request_fingerprint
+
+        extra = {
+            "asset_id": asset_id,
+            "template_id": template_id,
+            "object_id_present": bool(object_id),
+            "request_fingerprint": request_fingerprint(
+                method=method, url=url, body=object_id,
+            ),
+        }
+        return self.log(
+            "asset_request", command=method, url=url,
+            target_id=target_id, run_id=run_id,
+            reason="asset_request 按资产/模板构造请求",
+            extra=extra,
+        )
+
+    def log_ledger(self, *, action: str, url: str, object_id: str,
+                   lifecycle: str, target_id: str = "", run_id: str = "",
+                   identity: str = "") -> bool:
+        """对象生命周期台账变更审计（§10.4：对象 ID 提取结果与台账更新）。"""
+        return self.log(
+            "ledger", command=action, url=url,
+            target_id=target_id, run_id=run_id,
+            reason=f"台账变更：{action} → {lifecycle}",
+            extra={"object_id": object_id, "lifecycle": lifecycle,
+                   "identity": identity},
+        )
 
     # ── 持久化健康（P1-⑤）─────────────────────────────────────────
     @property

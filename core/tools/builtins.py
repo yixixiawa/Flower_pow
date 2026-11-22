@@ -208,6 +208,29 @@ BUILTINS: list[BuiltinTool] = [
         params=_obj({"name": {"type": "string", "description": "可选变量名"}}),
     ),
     BuiltinTool(
+        name="asset_request",
+        group="编排",
+        desc=(
+            "按已登记的 API 资产与操作模板构造**精确请求**并发送"
+            "（走 http_request 同一条策略/审批/台账链路）。"
+            "优先用这个而不是手拼 URL：资产未登记、操作类型未知、"
+            "缺对象 ID、批量删除语义都会被直接拒绝。"
+        ),
+        params=_obj(
+            {
+                "asset_id": {"type": "string", "description": "API 资产 ID（与 method+path 二选一）"},
+                "method": {"type": "string", "description": "与 path 一起定位资产，如 GET"},
+                "path": {"type": "string", "description": "接口路径，如 /api/users/{id} 或 /api/users/33"},
+                "operation_type": {"type": "string", "enum": ["LIST", "DETAIL", "CREATE", "UPDATE", "DELETE", "UPLOAD", "EXPORT"],
+                                   "description": "留空则用资产声明的操作类型"},
+                "object_id": {"type": "string", "description": "对象 ID（UPDATE/DELETE 必填，来自 CREATE 响应）"},
+                "query": {"type": "object", "description": "query 参数（分页字段必须在模板声明内）"},
+                "body": {"type": "object", "description": "请求体（JSON）"},
+                "confirm_deleted": {"type": "boolean", "description": "DELETE 成功后自动只读核查（404 → 确认删除）"},
+            },
+        ),
+    ),
+    BuiltinTool(
         name="http_request",
         group="侦察",
         desc=(

@@ -824,12 +824,36 @@ class _ToolRunnerBase:
                 self._observe_identity(dict(args.get("headers") or {}) if isinstance(
                     args.get("headers"), dict
                 ) else {}, url, body, session=session)
+                # ── API 资产声明作为第 8 分类信号（totals.md §9.3）────────
+                # 已登记资产对 (method, normalized_path) 的 operation_type
+                # 参与分类，**只升不降**；AUTH 用途资产不参与（AUTH 独立）。
+                # 查找失败静默降级为无信号——资产是辅助输入，不能让分类
+                # 主链路因它出错。
+                asset_op = ""
+                try:
+                    from core.state.api_registry import ApiAssetRegistry as _Reg
+
+                    _result = getattr(session, "result", None)
+                    _assets = getattr(_result, "assets", None)
+                    if _assets:
+                        _path = urlparse(url).path or "/"
+                        _tgt = str(getattr(_result, "target_id", "") or "")
+                        _reg = _Reg(_assets, target_id=_tgt)
+                        _a = _reg.find(method or "GET", _path)
+                        if _a is None and not _tgt:
+                            # 旧资产没打归属标：仅在会话本身无 target_id 时放宽
+                            _a = _Reg(_assets).find(method or "GET", _path)
+                        if _a is not None and not _a.auth_kind:
+                            asset_op = _a.operation_type
+                except Exception:  # noqa: BLE001 —— 资产查找失败不阻断策略
+                    asset_op = ""
                 d = guard.check_request(
                     url, method=method, body=body,
                     params=params,
                     poc_hint=poc_id,
                     history_hint=self._history_hint(url),
                     ctx=self._policy_ctx(session, url),
+                    asset_operation=asset_op,
                 )
                 return await self._review_or_allow(d, session, url, with_ledger=True, req_ctx={
                     "method": method, "params": params, "body": body, "poc_id": poc_id,
@@ -1165,12 +1189,20 @@ class _ToolRunnerBase:
             )
             return
         obj_id = extract_object_id(url, response_text, url_first=action == "update")
-        self.test_ledger.record(
+        obj = self.test_ledger.record(
             url, action,
             run_id=pend.get("run_id") or "",
             target_id=pend.get("target_id") or "",
             identity=pend.get("identity") or "",
             object_id=obj_id,
+        )
+        # 台账变更审计（totals.md §10.4）：对象 ID 提取结果与落账事实。
+        self.policy_audit.log_ledger(
+            action=action or "", url=url, object_id=obj_id,
+            lifecycle=obj.lifecycle if obj is not None else "NOT_RECORDED",
+            target_id=pend.get("target_id") or "",
+            run_id=pend.get("run_id") or "",
+            identity=pend.get("identity") or "",
         )
 
     def _approver_label(self) -> str:
@@ -1367,10 +1399,12 @@ class _ToolRunnerBase:
         返回拒绝文本或 None。
         """
         tid, rid = self._policy_scope(session)
+        extra = {"signals": list(d.signals)[:6]} if d.signals else {}
+        extra.update(self._audit_identity_extra(session))
         persisted = self.policy_audit.log(
             "allow", command=d.command, level=d.level, decision=d.decision,
             category=d.category, url=url, target_id=tid, run_id=rid,
-            reason=d.reason, extra={"signals": list(d.signals)[:6]} if d.signals else None,
+            reason=d.reason, extra=extra or None,
         )
         action = self._LEDGER_ACTIONS.get(d.command)
         if action and url and action != "delete":
@@ -1400,6 +1434,25 @@ class _ToolRunnerBase:
         )
         return None
 
+    def _audit_identity_extra(self, session) -> dict[str, Any]:
+        """审计里区分**实际认证状态**与**身份绑定状态**（totals.md §9.7）：
+
+        * ``credentials_present``：本次请求是否实际携带凭证（真实认证状态）；
+        * ``identity_bound``：runner 当前是否绑定了具名身份（绑定状态）。
+        两者不能混为一谈：匿名身份 + 无凭证 = 未认证且未绑定；
+        ``cred:*`` 指纹身份 = 已认证且已绑定；匿名身份但绑定了具名身份
+        （残留）在逐请求解析后不可能出现——这正是本字段要盯的漂移。
+        """
+        creds = getattr(session, "credentials", None) or {}
+        try:
+            creds_present = bool(creds.get("token") or creds.get("headers"))
+        except Exception:  # noqa: BLE001
+            creds_present = False
+        return {
+            "credentials_present": creds_present,
+            "identity_bound": bool(self._identity),
+        }
+
     def _policy_deny(self, session, d, url: str = "") -> str:
         """DENY/UNKNOWN 决策的留痕 + 拒绝文本。拒绝也必须能对账。"""
         tid, rid = self._policy_scope(session)
@@ -1418,10 +1471,12 @@ class _ToolRunnerBase:
                 "  风险等级：L3\n"
                 f"  DENY 原因：{d.reason}（L3 永久拒绝，无审批出路）"
             )
+        extra = {"signals": list(d.signals)[:6]} if d.signals else {}
+        extra.update(self._audit_identity_extra(session))
         self.policy_audit.log(
             "deny", command=d.command, level=d.level, decision=d.decision,
             category=d.category, url=url, target_id=tid, run_id=rid,
-            reason=d.reason, extra={"signals": list(d.signals)[:6]} if d.signals else None,
+            reason=d.reason, extra=extra or None,
         )
         journal_mod.record_policy(
             session, decision=str(d.decision or "DENY"), command=d.command,
@@ -1555,16 +1610,9 @@ class _ToolRunnerBase:
     _last_merged = 0
 
     def _merge_assets(self, session, assets: list[Asset]) -> int:
-        seen = {(a.kind, a.value) for a in session.result.assets}
-        added = 0
-        for a in assets:
-            k = (a.kind, a.value)
-            if k in seen:
-                continue
-            seen.add(k)
-            session.result.assets.append(a)
-            added += 1
-        return added
+        # 统一走 ScanResult.add_assets：去重 + 归属打标都在那一处，
+        # 不再自己维护第二份 (kind, value) 去重逻辑。
+        return session.result.add_assets(list(assets))
 
     def _merge_findings(self, session, findings: list[Finding]) -> int:
         """并入发现。去重、误报排除、重排都在 ``ScanResult.add_findings`` 里做。

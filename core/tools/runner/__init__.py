@@ -43,6 +43,7 @@ r"""工具执行器——把模型的 tool_call 变成真实动作。
 from __future__ import annotations
 
 from core.tools.runner.artifacts import ArtifactMixin
+from core.tools.runner.asset_ops import AssetOpsMixin
 from core.tools.runner.base import MAX_TOOL_OUTPUT, ToolBlocked, _ToolRunnerBase
 from core.tools.runner.chain import ChainMixin
 from core.tools.runner.evidence import EvidenceMixin
@@ -67,6 +68,7 @@ class ToolRunner(
     FileMixin,
     ExternalMixin,
     ArtifactMixin,
+    AssetOpsMixin,
     TaskMixin,
     _ToolRunnerBase,
 ):

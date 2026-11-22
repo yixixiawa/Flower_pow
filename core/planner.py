@@ -122,7 +122,7 @@ class Planner:
             t.actions.append("端口探测")
             try:
                 assets = await PortScanner(self.cfg.scan).run(host, False)
-                session.result.assets.extend(assets)
+                session.result.add_assets(assets)
                 self.log(f"   端口：{len(assets)} 个开放")
             except Exception as exc:  # noqa: BLE001
                 t.notes.append(f"端口扫描失败：{type(exc).__name__}")
@@ -137,7 +137,7 @@ class Planner:
             sc = SubdomainCollector(self.cfg.scan, verbose=False)
             try:
                 assets = await sc.assets(base, verbose=False, passive_only=True)
-                session.result.assets.extend(assets)
+                session.result.add_assets(assets)
                 if assets:
                     self.log(f"   子域：被动源枚举到 {len(assets)} 个")
                     t.notes.append(
@@ -155,7 +155,7 @@ class Planner:
             js = JsAnalyzer(self.cfg.scan)
             try:
                 assets = await js.run(base, False)
-                session.result.assets.extend(assets)
+                session.result.add_assets(assets)
                 self.log(
                     f"   JS：端点 {len(session.result.assets_of('endpoint'))}、"
                     f"凭据 {len(session.result.assets_of('secret'))}、"
@@ -170,7 +170,7 @@ class Planner:
         oa = OpenApiCollector(self.cfg.scan, verbose=False)
         try:
             assets = await oa.run(base, verbose=False)
-            session.result.assets.extend(assets)
+            session.result.add_assets(assets)
             if assets:
                 self.log(f"   接口文档：{oa.spec_url} → {len(assets)} 个操作")
                 no_auth = [a for a in assets if not a.meta["auth"]]
@@ -193,7 +193,7 @@ class Planner:
             ps = PathScanner(self.cfg.scan)
             try:
                 assets = await ps.run(base, False)
-                session.result.assets.extend(assets)
+                session.result.add_assets(assets)
             except Exception:  # noqa: BLE001
                 pass
             finally:

@@ -438,7 +438,7 @@ class SubdomainScanner:
             try:
                 js = JsAnalyzer(self.cfg.scan)
                 assets = await asyncio.wait_for(js.run(url, False), timeout=15)
-                r.assets.extend(assets or [])
+                r.add_assets(assets or [])
             except Exception:  # noqa: BLE001 - JS 分析失败不影响探活结论
                 pass
             r.finished_at = time.time()

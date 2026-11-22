@@ -96,6 +96,19 @@ def candidate_ids(url: str) -> list[str]:
     return out
 
 
+# ── 对象生命周期状态（totals.md §7.7）────────────────────────────────
+# CREATED/UPDATED：登记时的事实；DELETE_PENDING：删除请求已发出、结果未知
+# （超时/断连不能认定成功）；DELETED：只读核查确认不存在了；
+# CREATE_UNKNOWN：创建请求结果未知（超时等），不得自动登记为可删除对象；
+# DELETE_FAILED：删除失败——对象还在，恢复为可删除（需重新走审批）。
+LIFECYCLE_CREATED = "CREATED"
+LIFECYCLE_UPDATED = "UPDATED"
+LIFECYCLE_DELETE_PENDING = "DELETE_PENDING"
+LIFECYCLE_DELETED = "DELETED"
+LIFECYCLE_CREATE_UNKNOWN = "CREATE_UNKNOWN"
+LIFECYCLE_DELETE_FAILED = "DELETE_FAILED"
+
+
 @dataclass(slots=True)
 class TrackedObject:
     """一个被本次测试生命周期 touches 过的对象。"""
@@ -107,6 +120,15 @@ class TrackedObject:
     at: float = field(default_factory=time.time)
     identity: str = ""       # 操作时的账号身份（边界 1 的绑定信息）
     object_id: str = ""      # **具体对象标识**（创建/上传成功后从响应取得）
+    # ── 生命周期扩展（totals.md §7.3，只加确有必要的字段）────────────
+    lifecycle: str = ""      # §7.7 六态之一；空=旧条目（兼容）
+    session_id: str = ""     # 所属会话
+    environment: str = ""    # 操作时的目标环境
+    source: str = ""         # 登记来源（asset_op / http_request / manual）
+    create_asset_id: str = ""    # 创建所用的 API 资产 ID
+    delete_pending_at: float = 0.0  # 进入 DELETE_PENDING 的时刻
+    deleted_at: float = 0.0         # 只读核查确认删除的时刻
+    delete_note: str = ""           # 删除过程备注（超时/失败原因）
 
 
 class TestLedger:
@@ -124,6 +146,8 @@ class TestLedger:
     def record(
         self, url: str, action: str, run_id: str = "", target_id: str = "",
         identity: str = "", object_id: str = "",
+        *, environment: str = "", session_id: str = "", source: str = "",
+        create_asset_id: str = "",
     ) -> TrackedObject | None:
         """登记一个对象动作。**生命周期纪律（整改）**：
 
@@ -131,7 +155,10 @@ class TestLedger:
           目标与轮次下，缺任一维度的登记一律拒绝（否则等于登记一笔
           跨目标/跨轮次永久有效的"僵尸对象"，之后删除判定会被它放行）；
         * 创建/上传没有对象标识就不登记（P0-②：仅在创建成功并取得
-          对象标识后登记）。
+          对象标识后登记）——结果未知的创建走 :meth:`record_unknown`，
+          它**不会**产生可删除条目；
+        * update 只记事件：不改变对象创建来源，也不因此获得删除资格
+          （§7.5，:meth:`_deletable` 的严格口径不变）。
 
         返回登记条目或 None。
         """
@@ -143,6 +170,11 @@ class TestLedger:
             # 创建/上传没拿到标识：登记无意义（删除判定靠标识匹配），
             # 不登记 → 之后删除一律按未知对象拒绝（fail-closed）。
             return None
+        lifecycle = ""
+        if action in ("create", "upload"):
+            lifecycle = LIFECYCLE_CREATED
+        elif action == "update":
+            lifecycle = LIFECYCLE_UPDATED
         obj = TrackedObject(
             url=self._key(url),
             action=action,
@@ -150,9 +182,196 @@ class TestLedger:
             target_id=target_id,
             identity=identity,
             object_id=object_id or "",
+            lifecycle=lifecycle,
+            session_id=session_id,
+            environment=environment,
+            source=source,
+            create_asset_id=create_asset_id,
         )
         self._objects.append(obj)
         return obj
+
+    def record_unknown(
+        self, url: str, *, action: str = "create", run_id: str = "",
+        target_id: str = "", identity: str = "", note: str = "",
+        environment: str = "", source: str = "",
+    ) -> TrackedObject | None:
+        """结果未知的创建/上传（超时、断连、响应不可解析，§8.9）。
+
+        **不得登记为可删除对象**（§7.4 第 3 条：无法确认结果时不登记），
+        但要留痕：生命周期置 ``CREATE_UNKNOWN``，删除判定对它一律拒绝，
+        直到只读核查确认对象实际状态。返回登记条目或 None（维度缺失）。
+        """
+        if not target_id or not run_id:
+            return None
+        obj = TrackedObject(
+            url=self._key(url),
+            action=action if action in ("create", "upload") else "create",
+            run_id=run_id,
+            target_id=target_id,
+            identity=identity,
+            object_id="",
+            lifecycle=LIFECYCLE_CREATE_UNKNOWN,
+            session_id="",
+            environment=environment,
+            source=source or "unknown_result",
+            delete_note=note,
+        )
+        self._objects.append(obj)
+        return obj
+
+    # ── 删除生命周期（§7.6 / §7.7）───────────────────────────────
+
+    def _find_lifecycle_entry(
+        self, url: str, *, run_id: str, target_id: str, identity: str,
+        object_id: str = "",
+        actions: tuple[str, ...] = ("create", "upload"),
+        require_object_id: bool = True,
+    ) -> TrackedObject | None:
+        """找生命周期操作对应的目标条目。
+
+        默认只匹配**本次创建/上传且取得标识**的条目（删除生命周期的
+        严格口径）；``actions`` / ``require_object_id=False`` 用于查询
+        update 条目与 CREATE_UNKNOWN（无 ID）条目的状态。
+        """
+        key = self._key(url)
+        cands = candidate_ids(url)
+        target_oid = object_id or ""
+        for o in reversed(self._objects):
+            if o.action not in actions:
+                continue
+            if require_object_id and not o.object_id:
+                continue
+            if target_oid and o.object_id and o.object_id != target_oid:
+                continue
+            if o.target_id != target_id or o.run_id != run_id or o.identity != identity:
+                continue
+            if o.url == key:
+                return o
+            # 跨端点按 id 命中：只要条目有标识就尝试（查询 CREATE_UNKNOWN
+            # 无 ID 条目时走上面的精确键匹配）
+            if o.object_id and (not cands or o.object_id in cands):
+                try:
+                    p_reg = urlparse(o.url or "")
+                    p_del = urlparse(key)
+                except ValueError:
+                    continue
+                if (p_reg.netloc or "") != (p_del.netloc or ""):
+                    continue
+                base_dir = normalize_url_path(p_reg.path or "").rstrip("/")
+                del_path = normalize_url_path(p_del.path or "/")
+                if base_dir and del_path.startswith(base_dir + "/"):
+                    return o
+        return None
+
+    def mark_delete_pending(
+        self, url: str, *, run_id: str = "", target_id: str = "",
+        identity: str = "", object_id: str = "", note: str = "",
+    ) -> TrackedObject | None:
+        """删除请求即将发出：置 ``DELETE_PENDING``（§7.7）。
+
+        只对**本次创建/上传且取得标识**的对象生效；找不到条目返回 None。
+        置为 PENDING 后再次删除会被拒绝（结果未知时禁止叠加删除）。
+        """
+        o = self._find_lifecycle_entry(
+            url, run_id=run_id, target_id=target_id, identity=identity,
+            object_id=object_id,
+        )
+        if o is None:
+            return None
+        o.lifecycle = LIFECYCLE_DELETE_PENDING
+        o.delete_pending_at = time.time()
+        if note:
+            o.delete_note = note
+        return o
+
+    def mark_delete_result(
+        self, url: str, *, run_id: str = "", target_id: str = "",
+        identity: str = "", object_id: str = "", status: str = "",
+        note: str = "",
+    ) -> bool:
+        """记录删除请求的结果（§7.7 六态流转）：
+
+        * ``DELETE_FAILED``：对象还在——恢复 ``CREATED``（仍可删除，
+          但需重新走审批）；
+        * ``CREATE_UNKNOWN``：结果未知（超时等）——保持未知态，
+          删除判定继续拒绝，直到只读核查；
+        * ``DELETED``：**只允许由 :meth:`confirm_deletion` 设置**——
+          删除超时不能直接认定成功（§7.7），这里传 DELETED 视为非法
+          并按 CREATE_UNKNOWN 处理。
+        """
+        o = self._find_lifecycle_entry(
+            url, run_id=run_id, target_id=target_id, identity=identity,
+            object_id=object_id,
+        )
+        if o is None:
+            return False
+        if status == LIFECYCLE_DELETE_FAILED:
+            o.lifecycle = LIFECYCLE_CREATED  # 对象还在，恢复可删除
+            if note:
+                o.delete_note = note
+            return True
+        if status == LIFECYCLE_CREATE_UNKNOWN or status == LIFECYCLE_DELETED:
+            # 直接声称 DELETED 不接受：必须走只读核查确认（fail-closed）
+            o.lifecycle = LIFECYCLE_CREATE_UNKNOWN
+            if note:
+                o.delete_note = note or o.delete_note
+            return True
+        return False
+
+    def confirm_deletion(
+        self, url: str, *, run_id: str = "", target_id: str = "",
+        identity: str = "", object_id: str = "", note: str = "",
+    ) -> bool:
+        """**只读核查**确认对象已不存在（§7.7：删除超时不能直接认定成功）。
+
+        只有 ``DELETE_PENDING`` / ``CREATE_UNKNOWN`` 状态的条目可以被
+        确认；确认后置 ``DELETED``，删除判定对它不再放行。CREATE_UNKNOWN
+        条目（无 object_id）按 URL 键精确匹配。
+        """
+        o = self._find_lifecycle_entry(
+            url, run_id=run_id, target_id=target_id, identity=identity,
+            object_id=object_id, require_object_id=False,
+        )
+        if o is None:
+            return False
+        if o.lifecycle not in (LIFECYCLE_DELETE_PENDING, LIFECYCLE_CREATE_UNKNOWN):
+            return False
+        o.lifecycle = LIFECYCLE_DELETED
+        o.deleted_at = time.time()
+        if note:
+            o.delete_note = note
+        return True
+
+    def lifecycle_of(
+        self, url: str, *, run_id: str = "", target_id: str = "",
+        identity: str = "", object_id: str = "",
+    ) -> str:
+        """查询对象的当前生命周期状态（未知返回空串）。
+
+        **优先查本次创建/上传条目**（删除生命周期挂在它上面），查不到
+        再退回 update 条目——同 URL 的 update 记录不得遮蔽 create 条目
+        的 DELETE_PENDING/CREATE_UNKNOWN 状态（否则确认流程会误判）。
+        """
+        o = self._find_lifecycle_entry(
+            url, run_id=run_id, target_id=target_id, identity=identity,
+            object_id=object_id, require_object_id=False,
+        )
+        if o is None:
+            o = self._find_lifecycle_entry(
+                url, run_id=run_id, target_id=target_id, identity=identity,
+                object_id=object_id, actions=("update",),
+                require_object_id=False,
+            )
+        return o.lifecycle if o is not None else ""
+
+    def pending_deletes(self, run_id: str = "") -> list[TrackedObject]:
+        """处于删除结果未知状态的条目（提示调用方做只读核查）。"""
+        return [
+            o for o in self._objects
+            if o.lifecycle in (LIFECYCLE_DELETE_PENDING, LIFECYCLE_CREATE_UNKNOWN)
+            and (not run_id or o.run_id == run_id)
+        ]
 
     def known(
         self, url: str, *, run_id: str = "", target_id: str = "",
@@ -267,6 +486,14 @@ class TestLedger:
             return False
         for o in reversed(self._objects):
             if o.action not in ("create", "upload") or not o.object_id:
+                continue
+            # 生命周期守门（§7.6/§7.7）：结果未知（DELETE_PENDING/
+            # CREATE_UNKNOWN）时禁止叠加删除；已确认删除（DELETED）的
+            # 对象自然不再可删。
+            if o.lifecycle in (
+                LIFECYCLE_DELETE_PENDING, LIFECYCLE_CREATE_UNKNOWN,
+                LIFECYCLE_DELETED,
+            ):
                 continue
             if o.target_id != target_id or o.run_id != run_id or o.identity != identity:
                 continue

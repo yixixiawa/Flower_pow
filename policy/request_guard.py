@@ -69,6 +69,20 @@ _SCHEDULE_HINTS = re.compile(r"(cron|schedule[_d]?|interval|delayed[_-]?run)", r
 # 请求体出现写语义动词（POST /search 带 {"action":"delete"} 这种）
 _BODY_ACTION = re.compile(r"[\"'](action|op|operation|type)[\"']\s*:\s*[\"'](\w+)[\"']", re.I)
 
+# ── API 资产声明 → 分类映射（totals.md §9.3 信号之一）────────────────
+# 资产声明只是** eighth 个分类信号**：与其它维度一样只升不降，
+# 绝不覆盖其它维度的更高判定。AUTH 用途的资产不参与（AUTH 独立分类，
+# 由调用方传空串实现——见 runner 的资产查找）。
+_ASSET_OP_CATEGORY: dict[str, str] = {
+    "LIST": ApiCategory.READ,
+    "DETAIL": ApiCategory.READ,
+    "CREATE": ApiCategory.CREATE,
+    "UPDATE": ApiCategory.UPDATE,
+    "DELETE": ApiCategory.DELETE,
+    "UPLOAD": ApiCategory.UPLOAD,
+    "EXPORT": ApiCategory.EXPORT,
+}
+
 # 各维度的风险排名：数值越大风险越高（"更高风险为准"的实现依据）
 _RISK_RANK = {
     ApiCategory.READ: 0,
@@ -144,6 +158,7 @@ def classify_request(
     params: dict[str, Any] | None = None,
     poc_hint: str = "",
     history_hint: str = "",
+    asset_operation: str = "",
 ) -> ClassifiedRequest:
     """按七维度识别接口操作类型，**任一维度更高风险按更高风险处理**。
 
@@ -151,6 +166,11 @@ def classify_request(
     历史行为 / 认证要求 / 目标环境。前三项在这里判定；POC 声明与历史行为
     以字符串提示传入；认证要求与目标环境不改变**分类**（它们是决策阶段的
     条件），但会产生信号记录。
+
+    ``asset_operation``（totals.md §9.3）：API 资产声明的操作类型，作为
+    第 8 个分类信号参与——**只升不降**：资产说 CREATE、Method 说 DELETE
+    时仍按 DELETE；资产说 LIST、路径说 DELETE 时仍按 DELETE。HTTP Method
+    从来不是唯一风险依据（totals.md 核心原则 3）。
     """
     signals: list[str] = []
     worst = ApiCategory.READ
@@ -255,6 +275,11 @@ def classify_request(
     # 维度 7（认证要求 / 目标环境）不改变分类，仅记信号：
     # 它们是决策条件（api_policy.decide 的入参），混进分类会让
     # "这是什么操作"和"允不允许做"两个问题互相污染。
+
+    # ── 维度 8：API 资产声明（totals.md §9.3；只升不降）─────────────
+    asset_cat = _ASSET_OP_CATEGORY.get((asset_operation or "").upper(), "")
+    if asset_cat:
+        bump(asset_cat, f"API 资产声明 {asset_operation.upper()}")
 
     # ── 特判：SQL 注入验证 / 批量删除 / 定时任务执行 ──────────────
     command = _map_command(worst, signals)
@@ -700,13 +725,19 @@ class RequestGuard:
         poc_hint: str = "",
         history_hint: str = "",
         ctx: GuardContext | None = None,
+        asset_operation: str = "",
     ) -> PolicyDecision:
-        """识别 + 决策。**策略恒生效**（P0-2：enabled 不再是旁路）。"""
+        """识别 + 决策。**策略恒生效**（P0-2：enabled 不再是旁路）。
+
+        ``asset_operation``：已登记 API 资产声明的操作类型（第 8 分类
+        信号，只升不降，§9.3）。AUTH 用途资产由调用方传空串。
+        """
         ctx = ctx or GuardContext()
         body = normalize_body(body)     # dict/list → JSON（判定与发送看到同一份）
         cls = classify_request(
             url, method=method, body=body, params=params,
             poc_hint=poc_hint, history_hint=history_hint,
+            asset_operation=asset_operation,
         )
         # AUTH 分类没有矩阵授权行（COMMAND_FOR_CATEGORY 为空串）。登录/刷新/
         # 登出/验证码读取**不能**因此就"顺理成章"走 UNKNOWN——那会让 Agent

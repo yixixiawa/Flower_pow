@@ -158,15 +158,81 @@ class Fingerprint:
 
 @dataclass(slots=True)
 class Asset:
-    """侦察阶段发现的资产（端口 / 目录 / JS / 端点 / 密钥）。"""
+    """侦察阶段发现的资产（端口 / 目录 / JS / 端点 / 密钥）。
 
-    kind: str                # port | path | js | endpoint | secret
+    ``kind="api"`` 的接口资产在原有 4 字段之上使用下面这组扩展字段
+    （全部带默认值，旧快照缺字段照常加载）。**登记不等于授权**：这些
+    字段只是接口的"描述"，真正能不能执行由 policy 层按实际请求判定，
+    与本结构无关（见 ``policy/api_policy.py`` 的十条矩阵）。
+    """
+
+    kind: str                # port | path | js | endpoint | secret | api
     value: str
     meta: dict[str, Any] = field(default_factory=dict)
     source: str = ""
+    # ── API 接口资产扩展（totals.md §3.2，按需分阶段填充）────────────
+    # 唯一性约束 = target_id + METHOD + normalized_path（api_registry）
+    asset_id: str = ""
+    target_id: str = ""
+    run_id: str = ""
+    method: str = ""
+    path: str = ""
+    normalized_path: str = ""
+    summary: str = ""
+    tags: list[str] = field(default_factory=list)
+    # HIGH / MEDIUM / LOW（LOW=只凭路径或关键词推测）
+    confidence: str = ""
+    auth_required: bool = False
+    # login / refresh / logout 等认证用途（空=非认证接口）
+    auth_kind: str = ""
+    # [{"name":..., "in": "path|query|body", "required": bool, "type": str}]
+    parameters: list[dict[str, Any]] = field(default_factory=list)
+    body_schema: dict[str, Any] = field(default_factory=dict)
+    response_schema: dict[str, Any] = field(default_factory=dict)
+    # 响应中对象 ID 的提取路径（data.id / data.records[].id），必须来自
+    # 响应结构证据或已验证模板——CRUD 的 ID 流从这里取，不猜（§6.4）
+    response_id_paths: list[str] = field(default_factory=list)
+    # 所属业务资源（如 /users），来自路径推导或 OpenAPI tags
+    resource: str = ""
+    # LIST / DETAIL / CREATE / UPDATE / DELETE / UPLOAD / EXPORT（描述性建议）
+    operation_type: str = ""
+    object_id_fields: list[str] = field(default_factory=list)
+    environment: str = ""
+    discovered_at: float = 0.0
+    # [{"source":..., "at":..., "ref":...}] 多来源证据合并（不覆盖）
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    # DISCOVERED / VERIFIED / TEMPLATE_BOUND / REVIEW_REQUIRED / DISABLED
+    status: str = ""
+    # 参数+请求体结构指纹；结构冲突检测用它，冲突→REVIEW_REQUIRED
+    schema_hash: str = ""
+
+    # 序列化的 API 扩展字段（保持固定顺序，快照 diff 稳定）
+    _API_FIELDS = (
+        "asset_id", "target_id", "run_id", "method", "path", "normalized_path",
+        "summary", "tags", "confidence", "auth_required", "auth_kind",
+        "parameters", "body_schema", "response_schema", "response_id_paths",
+        "resource",
+        "operation_type", "object_id_fields", "environment", "discovered_at",
+        "evidence", "status", "schema_hash",
+    )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "value": self.value, "meta": self.meta, "source": self.source}
+        d = {"kind": self.kind, "value": self.value, "meta": self.meta, "source": self.source}
+        for name in self._API_FIELDS:
+            v = getattr(self, name)
+            if v == "" or v == 0.0 or v is False or (
+                isinstance(v, (list, dict)) and not v
+            ):
+                continue  # 缺省字段不落盘，快照体积与旧格式尽量一致
+            d[name] = v
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Asset":
+        """宽容反序列化：未知键丢弃（旧代码写的新快照 / 前向兼容）。"""
+        d = d or {}
+        known = {"kind", "value", "meta", "source", *cls._API_FIELDS}
+        return cls(**{k: v for k, v in d.items() if k in known})
 
 
 @dataclass(slots=True)
@@ -874,6 +940,57 @@ class ScanResult:
         )
         return added
 
+    def add_assets(self, incoming: list[Asset], *, restamp: bool = False) -> int:
+        """资产进入会话的**唯一收口**：去重 → 打标。
+
+        与 ``add_findings`` 同一设计理由：各处直接 ``assets.extend(...)``
+        的时代，任何"入库策略"（打标、去重、API 资产登记）都得逐调用点
+        打补丁。totals.md §5.4 的发现流程第 9~10 步（去重、写入注册表）
+        也从这里起步——API 资产随后的合并/冲突检测在
+        :mod:`core.state.api_registry`，本方法只负责**同一性去重**。
+
+        去重键：API 资产 ``("api", target, method, normalized_path)``；
+        其它资产 ``("kind", value)``。``restamp=True`` 用于并入外部
+        扫描结果（语义同 :meth:`add_findings`）。
+
+        返回真正新增的条数。
+        """
+        cur_t = self._scope_target()
+        cur_r = self.current_run_id
+        seen = set()
+        for a in self.assets:
+            if a.kind == "api":
+                seen.add(("api", a.target_id or cur_t, (a.method or "").upper(),
+                          a.normalized_path or a.path or a.value))
+            else:
+                seen.add((a.kind, a.value))
+        added = 0
+        for a in incoming:
+            if a.kind == "api":
+                norm = a.normalized_path or a.value
+                key = ("api", a.target_id or cur_t, (a.method or "").upper(), norm)
+            else:
+                key = (a.kind, a.value)
+            if key in seen:
+                continue
+            seen.add(key)
+            # 三层隔离打标：归属在入库时固定（API 资产有专属字段）
+            if a.kind == "api":
+                if restamp or not a.target_id:
+                    a.target_id = cur_t
+                if restamp or not a.run_id:
+                    a.run_id = cur_r
+                if not a.asset_id:
+                    from core.state.api_registry import asset_id_for, normalize_path
+
+                    a.normalized_path = a.normalized_path or normalize_path(a.path or a.value)
+                    a.asset_id = asset_id_for(
+                        a.target_id, (a.method or "").upper(), a.normalized_path
+                    )
+            self.assets.append(a)
+            added += 1
+        return added
+
     def tech(self) -> list[str]:
         seen: list[str] = []
         for fp in self.fingerprints:
@@ -934,7 +1051,7 @@ class ScanResult:
             started_at=float(d.get("started_at") or time.time()),
             finished_at=float(d.get("finished_at") or 0.0),
             fingerprints=[Fingerprint.from_dict(x) for x in (d.get("fingerprints") or [])],
-            assets=[Asset(**x) for x in (d.get("assets") or []) if isinstance(x, dict)],
+            assets=[Asset.from_dict(x) for x in (d.get("assets") or []) if isinstance(x, dict)],
             findings=[Finding.from_dict(x) for x in (d.get("findings") or [])],
             # 线索只来自会话快照（报告 JSON 不含这个键）
             pending_clues=[

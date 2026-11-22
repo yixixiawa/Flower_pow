@@ -32,6 +32,16 @@ RAG（kb）读它做检索匹配，调度器（core/scheduler）读它决定下�
 from __future__ import annotations
 
 from core.state.enums import Category, FindingStatus, Severity
+from core.state.api_registry import (
+    ApiAssetRegistry,
+    ASSET_STATUSES,
+    OPERATION_TYPES,
+    asset_id_for,
+    derive_resource,
+    make_api_asset,
+    normalize_path,
+    schema_fingerprint,
+)
 from core.state.models import (
    AttackChain,
    AttackStep,
@@ -57,5 +67,8 @@ __all__ = [
     "PendingClue",
     "dismiss_finding", "restore_finding",
     "ScanResult", "ScanRun",
+    "ApiAssetRegistry", "ASSET_STATUSES", "OPERATION_TYPES",
+    "asset_id_for", "derive_resource", "make_api_asset", "normalize_path",
+    "schema_fingerprint",
     "re_search", "safe_name", "dataclass_to_dict",
 ]

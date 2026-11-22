@@ -160,7 +160,7 @@ class _ReconMixin:
         if self.cfg.scan.port_scan_enabled and host:
             try:
                 assets = await PortScanner(self.cfg.scan).run(host, verbose)
-                result.assets.extend(assets)
+                result.add_assets(assets)
                 web_ports = [a.value for a in assets if a.meta.get("web")]
                 if web_ports and verbose:
                     self._log(f"      开放 Web 端口：{', '.join(web_ports)}", verbose)
@@ -173,7 +173,7 @@ class _ReconMixin:
                 sc = SubdomainCollector(self.cfg.scan, verbose)
                 try:
                     sub_assets = await sc.assets(base, verbose, passive_only=True)
-                    result.assets.extend(sub_assets)
+                    result.add_assets(sub_assets)
                     if sub_assets:
                         srcs = sorted({a.meta.get("source", "") for a in sub_assets})
                         result.notes.append(
@@ -205,7 +205,7 @@ class _ReconMixin:
                 js = JsAnalyzer(self.cfg.scan)
                 try:
                     assets = await js.run(base, verbose)
-                    result.assets.extend(assets)
+                    result.add_assets(assets)
                     secrets = result.assets_of("secret")
                     internals = result.assets_of("internal")
                     endpoints = result.assets_of("endpoint")
@@ -228,7 +228,7 @@ class _ReconMixin:
                 ps = PathScanner(self.cfg.scan)
                 try:
                     assets = await ps.run(base, verbose)
-                    result.assets.extend(assets)
+                    result.add_assets(assets)
                     if verbose and assets:
                         self._log(f"      路径爆破发现 {len(assets)} 个有效路径", verbose)
                 finally:
@@ -244,7 +244,7 @@ class _ReconMixin:
                 jl = JsLogicDetector(self.cfg.scan, self._poc_map)
                 try:
                     assets, findings = await jl.run(base, verbose)
-                    result.assets.extend(assets)
+                    result.add_assets(assets)
                     result.add_findings(findings)
                     result.notes.extend(jl.notes)
                     if verbose and (findings or assets):

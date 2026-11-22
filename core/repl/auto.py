@@ -114,12 +114,8 @@ class _AutoMixin(_Base):
         turn = s.begin_turn("全自动（Alt+Shift / /auto）")
         a0, f0 = len(s.result.assets), len(s.result.findings)
 
-        seen_a = {(a.kind, a.value) for a in s.result.assets}
-        for a in result.assets:
-            k = (a.kind, a.value)
-            if k not in seen_a:
-                seen_a.add(k)
-                s.result.assets.append(a)
+        # 资产统一走 add_assets：去重 + 归属打标都在那一处（与 findings 对齐）。
+        s.result.add_assets(list(result.assets))
 
         # 发现统一走 add_findings：去重、误报排除、重排都在那一处。
         # 以前这里自己按 (poc_id, name, matched_at) 去重，与 toolrun 的
