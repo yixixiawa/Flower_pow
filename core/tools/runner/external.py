@@ -21,6 +21,67 @@ from core.tools.external import ExternalTool, all_external_tools
 from core.tools.probe import Probe
 from core.tools.runner.base import _classify_arg, _HARD_TIMEOUT, _NUMERIC_RE
 
+# ── 参数取值语义表（原 policy.VALUE_FLAGS，随策略拆除内联）──
+# 只描述"哪个选项的取值是什么东西"，让 -H "Content-Type: application/json"
+# 不被误判成文件路径。这是 argv 正确解析所需，不是权限策略。
+VALUE_FLAGS: dict[str, str] = {
+    "-H": "header", "--header": "header",
+    "-d": "data", "--data": "data", "--data-raw": "data", "--data-binary": "data",
+    "-u": "target", "--url": "target",
+    "-w": "wordlist", "--wordlist": "wordlist",
+    "-t": "template",
+    "-X": "raw", "--request": "raw", "-A": "raw", "--user-agent": "raw",
+    "-e": "raw", "--referer": "raw", "-b": "raw", "--cookie": "raw",
+    "-a": "raw", "--tags": "raw", "--severity": "raw", "-severity": "raw",
+    "-mc": "raw", "-fc": "raw", "-fs": "raw", "--status-codes": "raw",
+    "-x": "raw", "--exclude-status": "raw", "--exclude-text": "raw",
+    "--exclude-redirect": "raw", "--exclude-length": "raw",
+    "-p": "raw", "--top-ports": "raw", "--max-time": "raw",
+    "--connect-timeout": "raw", "-timeout": "raw", "--timeout": "raw",
+    "-rl": "raw", "-c": "raw", "--level": "raw", "--risk": "raw",
+    "--technique": "raw", "--threads": "raw", "--dbms": "raw",
+    "--enumerate": "raw", "-Tuning": "raw", "-maxtime": "raw",
+    "-Display": "raw", "--format": "raw", "--max-threads": "raw",
+    "--recursion-depth": "raw", "--rate": "raw", "--wait": "raw",
+    "-l": "raw", "-L": "raw", "-P": "raw", "-sV": "raw",
+}
+
+_HEADER_NAME = (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "!#$%&'*+.^_`|~-"
+)
+
+
+def _header_value_ok(value: str) -> bool:
+    raw = (value or "").strip()
+    if not raw or len(raw) > 2048:
+        return False
+    name, sep, val = raw.partition(":")
+    if not sep or not name or name.strip() != name:
+        return False
+    if any(ch not in _HEADER_NAME for ch in name):
+        return False
+    return not any(ord(ch) < 0x20 or ch == "\x7f" for ch in val)
+
+
+def _unsafe_file_ref(ref: str) -> bool:
+    raw = (ref or "").strip()
+    if not raw or "\x00" in raw:
+        return True
+    if raw.startswith(("~", "/", "\\")) or Path(raw).is_absolute():
+        return True
+    return ".." in raw.replace("\\", "/").split("/")
+
+
+def _looks_like_target(value: str) -> bool:
+    a = (value or "").strip()
+    if not a or any(ch.isspace() for ch in a):
+        return False
+    if "://" in a:
+        return a.split("://", 1)[0] in ("http", "https")
+    host = a.split(":", 1)[0]
+    return "." in host or host == "localhost"
+
 
 class ExternalMixin:
     """见模块说明。"""
@@ -38,12 +99,6 @@ class ExternalMixin:
         if spec is None:
             keys = ", ".join(s.key for s in specs)
             return f"【未知外部工具】{tool}。可用：{keys}"
-        # 网络能力无法被统一 Gateway 证明的工具（curl/wget）在这里再拦一道：
-        # 策略闸门是第一道，这里是"handler 被直接调用"时的第二道。
-        from policy import gateway
-
-        if gateway.is_unverifiable(spec.key):
-            return f"【已拦截】{gateway.unverifiable_reason(spec.key)}"
         probe = self.probes.get(spec.key)
         if probe is None or not probe.found:
             return (
@@ -69,17 +124,10 @@ class ExternalMixin:
     ) -> tuple[list[str], str]:
         """校验参数并返回 (argv, 错误信息)。空错误串表示通过。
 
-        取值语义由 :data:`policy.gateway.VALUE_FLAGS` 决定——**不再靠
-        "值里有没有斜杠"猜它是不是路径**。这一条是真实踩坑：``-H
-        "Content-Type: application/json"`` 曾因为值里有 ``/`` 被判成文件
-        引用，正常 Header 直接被拒。
-
-        文件类取值仍然走路径闸门：``-w``（字典）必须在项目目录内且存在，
-        ``-t``（模板）路径形式同样受限，``-H @file`` / ``-d @file`` 按
-        文件读取授权处理。**没有**为了修 Header 而放宽文件检查。
+        取值语义由模块级 :data:`VALUE_FLAGS` 决定（原策略网关内联），
+        不再靠"值里有没有斜杠"猜是不是路径——``-H
+        "Content-Type: application/json"`` 正常放行。
         """
-        from policy import gateway
-
         argv: list[str] = []
         scoped_targets: list[str] = []
         flag_seen = ""
@@ -102,15 +150,15 @@ class ExternalMixin:
                 flag_seen = a
                 continue
 
-            kind = gateway.VALUE_FLAGS.get(flag_seen, "")
+            kind = VALUE_FLAGS.get(flag_seen, "")
 
             # ── HTTP 头：普通 Header 合法（application/json 不是路径）──
             if kind == "header":
                 if a.startswith("@"):
                     ref = a[1:]
-                    if gateway.unsafe_file_ref(ref) or not self._path_inside_root(ref):
+                    if _unsafe_file_ref(ref) or not self._path_inside_root(ref):
                         return [], f"Header 文件引用未授权（必须在项目目录内且存在）：{a}"
-                elif not gateway.header_value_ok(a):
+                elif not _header_value_ok(a):
                     return [], f"Header 取值不合法：{a!r}（应为 'Name: value'，且不含 CR/LF）"
                 argv.append(a)
                 flag_seen = ""
@@ -120,7 +168,7 @@ class ExternalMixin:
             if kind == "data":
                 if a.startswith("@"):
                     ref = a[1:]
-                    if gateway.unsafe_file_ref(ref) or not self._path_inside_root(ref):
+                    if _unsafe_file_ref(ref) or not self._path_inside_root(ref):
                         return [], f"请求体文件引用未授权（必须在项目目录内且存在）：{a}"
                 argv.append(a)
                 flag_seen = ""
@@ -177,14 +225,6 @@ class ExternalMixin:
             argv.append(a)
             flag_seen = ""
 
-        # ── 目标范围：外部工具不得自带第二个目标 ─────────────────────
-        if bound_target:
-            for t in scoped_targets:
-                if not gateway.target_allowed(spec.key, t, bound_target):
-                    return [], (
-                        f"外部工具不得访问未绑定目标：{t}"
-                        f"（绑定目标 {bound_target}）"
-                    )
         if spec.needs_target and not scoped_targets:
             return [], (
                 f"{spec.key} 需要一个扫描目标，但参数里没有可识别的 URL/主机"

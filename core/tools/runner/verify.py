@@ -22,36 +22,10 @@ class VerifyMixin:
         if not username or not password:
             return "缺少 username / password"
         api = [a for a in session.result.assets if a.kind == "api"]
-        if not api:
-            base = target.rstrip("/")
-            # 授权只来自登记（guardschedule3.md）：路径关键词不直接授权。
-            # 没有清单时给出两条**登记路径**，登记后 AUTH_BOOTSTRAP 才放行。
-            return (
-                "还没有接口清单，且登记表里没有该目标的登录入口。授权只来自登记，两条登记路径：\n"
-                "1) REPL 里执行 /auth register <登录URL>（用户逐条确认，持久化到 "
-                "data/policy/auth_endpoints.yaml）；\n"
-                "2) 或在 config.yaml 的 policy.auth_endpoints 里加一条 "
-                "{target: <主机>, kind: login, url: <路径>}。\n"
-                f"登记后即可 http_request(url=\"{base}/<已登记路径>\", method=\"POST\", "
-                "body={\"username\":\"...\",\"password\":\"...\"})，或重新调用 login。\n"
-                "3) 不知道端点就先 recon_openapi / recon_js 拿清单——清单里的认证端点"
-                "自动算已登记。"
-            )
-
-        # 逐请求闸门：Authenticator 实际发出的每一个请求（验证码 GET、登录
-        # POST）都要过 AUTH_BOOTSTRAP 的请求级判定。**频率只在这里计一次**
-        # （guardschedule5 第三章）：工具级意图判定不计配额，否则同一登录
-        # 会被扣两次。验证码 GET 不计数（只对凭证提交计数）。
-        def precheck(req_url: str, method: str, body: str = "") -> str:
-            ctx = self._policy_ctx(session, req_url)
-            d = self.policy_guard.check_auth(
-                req_url, method=method, body=body, ctx=ctx,
-            )
-            return "" if d.allowed else d.reason
 
         session.credentials["username"] = username
         session.credentials["password"] = password
-        auth = Authenticator(self.cfg.scan, verbose=False, precheck=precheck)
+        auth = Authenticator(self.cfg.scan, verbose=False)
         try:
             res = auth.login(target.rstrip("/") + "/", api, username, password)
         finally:
@@ -64,8 +38,7 @@ class VerifyMixin:
             warn = "\n⚠ 该站验证码为纯文本 SVG，可被零成本自动识别（服务端选错了验证码载体）。" if res.captcha_kind == "svg" else ""
             return (
                 f"登录成功：{res.endpoint}\n{notes}\n"
-                f"已取得 Token（值不在此回显），后续可做带凭证的越权测试。\n"
-                f"注意：登录成功**不会**放行后续请求——写操作/导出/删除仍受权限矩阵约束。{warn}"
+                f"已取得 Token（值不在此回显），后续可做带凭证的越权测试。{warn}"
             )
         return f"登录未成功：{redact('；'.join(res.notes) or res.raw[:200])}"
 
@@ -104,15 +77,9 @@ class VerifyMixin:
 
     async def _h_run_pipeline(self, session, url: str = "") -> str:
         from core.scheduler import Scheduler
-        from policy.enforcer import active_scan_check, scoped_scan_config
 
         target = self._target_of(session, url)
-        # 统一策略入口（P1-10）：完整流水线与 Agent 逐请求闸门同一份 policy
-        allowed, msg = active_scan_check(self.cfg, target)
-        if not allowed:
-            return f"【已拦截】（策略）{msg}"
-        cfg, note = scoped_scan_config(self.cfg, target)
-        sched = Scheduler(cfg)
+        sched = Scheduler(self.cfg)
         res = await sched.scan(target, verbose=False)
         a = self._merge_assets(session, res.assets)
         f = self._merge_findings(session, res.findings)

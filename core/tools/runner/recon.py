@@ -29,10 +29,6 @@ class ReconMixin:
         try:
             ev = await det.send_request(
                 target, method=method or "GET", headers=headers, body=body or "",
-                # 闸门若已完成逐请求人工审批（上传/删除类 REVIEW），把这次
-                # 审批透传给探测器——否则同一个 REVIEW 会在 Detector 层
-                # 被再拦一次，"批了也发不出去"。
-                policy_approved=self._policy_approved_now,
             )
         finally:
             await det.aclose()
@@ -232,7 +228,7 @@ class ReconMixin:
         base = target.rstrip("/") + "/"
         lim = self._probe_limit(limit)
         ops = ops_from_assets(session.result.assets, lim)
-        det = ExploitProbeDetector(self.cfg.scan, self.poc_map, approver=self.approver)
+        det = ExploitProbeDetector(self.cfg.scan, self.poc_map)
         try:
             findings, stats = await det.run(base, ops, kinds=("sqli",), verbose=False)
         finally:
@@ -252,7 +248,7 @@ class ReconMixin:
         want = tuple(k.strip() for k in (kinds or "rce,fileread").split(",") if k.strip())
         if "all" in want:
             want = ("rce", "fileread", "upload")
-        det = ExploitProbeDetector(self.cfg.scan, self.poc_map, approver=self.approver)
+        det = ExploitProbeDetector(self.cfg.scan, self.poc_map)
         try:
             findings, stats = await det.run(base, ops, kinds=want, verbose=False)
         finally:

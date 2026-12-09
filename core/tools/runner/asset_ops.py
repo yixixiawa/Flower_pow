@@ -15,7 +15,7 @@ RequestGuard 分类、ApiPolicy 矩阵、GUARD 审批与 TestLedger 台账校验
 4~6. 解析参数 / 对象 ID / 类型校验（build_request：缺必填、缺 ID、
    批量键、未声明分页字段全部拒绝）；
 7. 校验请求体结构（模板 body_schema 有声明时校验键）；
-9. 提交 Policy —— 由内层 http_request 的 _policy_gate 完成；
+        (请求发送沿用内层 http_request 主链。)
 10. GUARD 审批 —— 同上（L2 类 REVIEW 逐请求审批）；
 11. 台账最终校验 —— 同上（_ledger_check）；
 12. 统一 Gateway —— detectors.send_request；
@@ -155,140 +155,29 @@ class AssetOpsMixin:
         except TemplateError as exc:
             return f"【已拦截】（构造）{exc}"
 
-        # ── 9~12. 回到主链发送（Policy/GUARD/台账/Gateway 全在内层）──
+        # ── 9~12. 回到主链发送 ─────────────────────────────────────
+        # （删除台账前置检查、构造留痕审计、DELETE 生命周期补记随安全策略
+        #  一并拆除，等待重写；此处保留"构造请求 → 内层发送"主链。）
         base = base_url or str(getattr(session, "target", "") or "")
         if not base:
             return "【已拦截】没有可用的目标 base URL（未绑定目标）。"
         url = _compose_url(base, req.path, req.query)
 
-        # 删除生命周期前置检查：结果未知（DELETE_PENDING）时**不重发
-        # 删除**——confirm_deleted 走只读核查，否则要求先核查再操作。
-        tid, rid = self._policy_scope(session)
-        ident = self._current_identity(session, url)
-        if op == OP_DELETE and self.test_ledger.lifecycle_of(
-            url, run_id=rid, target_id=tid, identity=ident,
-            object_id=str(object_id or ""),
-        ) == "DELETE_PENDING":
-            if confirm_deleted:
-                probe_code = await self._readonly_probe(base, req.path, session)
-                return self._settle_delete(
-                    url, run_id=rid, target_id=tid, identity=ident,
-                    object_id=str(object_id or ""), probe_code=probe_code,
-                    pending_skip=True,
-                )
-            return (
-                "【已拦截】该对象处于 DELETE_PENDING（上一次删除结果未知）："
-                "禁止叠加删除。请先做只读核查（asset_request "
-                "confirm_deleted=true 自动核查，或手动 GET 详情确认）。"
-            )
-
         headers: dict[str, str] = {}
         if req.content_type and req.body:
             headers["Content-Type"] = req.content_type
         payload = _json.dumps(req.body, ensure_ascii=False) if req.body else ""
-        # 构造留痕审计（totals.md §10.3）：asset_id / template_id / 请求指纹。
-        try:
-            tid0, rid0 = self._policy_scope(session)
-            self.policy_audit.log_asset_request(
-                method=req.method, url=url, asset_id=req.asset_id,
-                template_id=req.template_id, object_id=str(object_id or ""),
-                target_id=tid0, run_id=rid0,
-                identity=self._current_identity(session, url),
-            )
-        except Exception:  # noqa: BLE001 —— 审计是旁路
-            pass
-        inner_args = {
-            "url": url,
-            "method": req.method,
-            "headers": headers,
-            "body": payload,
-        }
-        inner = await self.execute("http_request", dict(inner_args), session)
+        inner = await self.execute("http_request", {
+            "url": url, "method": req.method,
+            "headers": headers, "body": payload,
+        }, session)
 
-        # 内层被闸门拦下/请求失败：原样回灌（保留状态标记，不加前缀）
+        # 内层请求失败：原样回灌（保留状态标记，不加前缀）
         if inner.startswith("【") or inner.startswith("请求失败"):
             return inner
 
-        # ── 13~14. 删除生命周期补记（§7.6/§7.7）─────────────────────
-        # http_request 固定输出"状态码：{code}  耗时：..."（recon.py）
-        note_bits = [f"asset_request:{op}", f"template={req.template_id}"]
-        if op == OP_DELETE:
-            import re as _re
-
-            m = _re.search(r"状态码：\s*(\d{3})", inner)
-            code = m.group(1) if m else ""
-            if code.startswith("2"):
-                o = self.test_ledger.mark_delete_pending(
-                    url, run_id=rid, target_id=tid, identity=ident,
-                    object_id=str(object_id or ""),
-                    note="；".join(note_bits + ["已收到 2xx，待只读核查"]),
-                )
-                if o is not None and confirm_deleted:
-                    # 只读核查：GET 详情，404 → 确认删除
-                    probe_code = await self._readonly_probe(base, req.path, session)
-                    return self._settle_delete(
-                        url, run_id=rid, target_id=tid, identity=ident,
-                        object_id=str(object_id or ""),
-                        probe_code=probe_code,
-                        delete_reply=inner,
-                    )
-                elif o is not None:
-                    inner += (
-                        "\n[asset_request] 删除请求已发出（DELETE_PENDING）："
-                        "请用只读 GET 核查对象是否已移除（asset_request "
-                        "confirm_deleted=true 可自动核查）。"
-                    )
-            else:
-                self.test_ledger.mark_delete_result(
-                    url, run_id=rid, target_id=tid, identity=ident,
-                    object_id=str(object_id or ""),
-                    status="DELETE_FAILED",
-                    note=f"删除响应 {code or '?'}",
-                )
         # 成功：加一行构造说明（不改变首行，状态标记解析不受影响）
         return _head(req, url) + inner
-
-    async def _readonly_probe(self, base: str, path: str, session) -> str:
-        """只读核查：GET 详情，返回状态码字符串（异常返回空串）。"""
-        import re as _re
-
-        probe = await self.execute("http_request", {
-            "url": _compose_url(base, path, {}),
-            "method": "GET",
-        }, session)
-        m = _re.search(r"状态码：\s*(\d{3})", probe or "")
-        return m.group(1) if m else ""
-
-    def _settle_delete(
-        self, url: str, *, run_id: str = "", target_id: str = "",
-        identity: str = "", object_id: str, probe_code: str,
-        pending_skip: bool = False, delete_reply: str = "",
-    ) -> str:
-        """根据只读核查结果结算删除状态（§7.7）。"""
-        lines = [
-            f"[asset_request] 只读核查 DELETE {url}"
-            + ("（未重发删除：上一次结果未知）" if pending_skip else "")
-        ]
-        if probe_code == "404":
-            self.test_ledger.confirm_deletion(
-                url, run_id=run_id, target_id=target_id, identity=identity,
-                object_id=object_id, note="只读核查 404",
-            )
-            lines.append("[asset_request] 只读核查 404：对象已确认删除（DELETED）。")
-        else:
-            self.test_ledger.mark_delete_result(
-                url, run_id=run_id, target_id=target_id, identity=identity,
-                object_id=object_id, status="CREATE_UNKNOWN",
-                note=f"只读核查返回 {probe_code or '?'}",
-            )
-            lines.append(
-                f"[asset_request] 只读核查返回 {probe_code or '?'}（非 404）："
-                f"对象状态未知（CREATE_UNKNOWN），禁止继续删除，需人工复核。"
-            )
-        if delete_reply:
-            lines.append(delete_reply)
-        return "\n".join(lines) + "\n"
-
 
 def _head(req, url: str) -> str:
     """成功输出的构造说明行（不改首行，状态标记解析不受影响）。"""

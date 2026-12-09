@@ -47,14 +47,7 @@ class ScanConfig(BaseModel):
     follow_redirects: bool = Field(default=True)
     verify_tls: bool = Field(default=False)
     proxy: str | None = Field(default=None)
-    # Detector 统一安全入口（P0-2）用的策略配置引用——由 Config 的
-    # model_post_init 回填（同一 PolicyConfig 对象，不序列化）。
-    # None = 独立构造的 ScanConfig（测试/库调用）→ 环境按 unknown 处理。
-    policy: "PolicyConfig | None" = Field(default=None, exclude=True, repr=False)
-    # 探测器（只拿得到 ScanConfig）写策略审计用的数据目录。由 Config
-    # 回填成 data_dir；独立构造时退回 ./data。审计必须与 Runner 同源，
-    # 否则"Detector 层拦截"在审计里看不见。
-    audit_dir: str = Field(default="")
+    # （安全策略配置引用与审计目录字段已删除，等待重写）
     # 代理例外表：命中的主机会**直连**，不走 proxy。
     # 这是**唯一**的直连出口——用户自己写进配置的显式声明，
     # 不是从 Windows 注册表 ProxyOverride 里继承来的副作用。
@@ -110,6 +103,8 @@ class ScanConfig(BaseModel):
     # ── 一次性高危探针（detectors/exploit）────────────────────────
     # 每个接口每类漏洞只尝试一次：命中即停、没命中就跳过、出错则跳过该次扫描。
     sqli_probe_enabled: bool = Field(default=True)
+    # 分档 SQLi 验证开关（原受安全策略分级护栏约束，护栏已拆等待重写）。
+    sqli_tiered_verify: bool = Field(default=False)
     rce_probe_enabled: bool = Field(default=True)
     file_read_probe_enabled: bool = Field(default=True)
     # 上传会往目标写文件，默认关闭；需显式开启
@@ -184,37 +179,6 @@ class IntelConfig(BaseModel):
     publish_dir: str = Field(default="./poc/community")
 
 
-class PolicyConfig(BaseModel):
-    """接口测试生命周期权限控制（policy/）配置。
-
-    环境判定的原则是**判不出就是 unknown，不猜**：unknown 在决策里
-    等价于拒绝（L1/L2 条件不满足），安全方向不会错。所以默认没有
-    任何环境绑定——要让 L1/L2 通过，必须在 ``environments`` 里显式
-    把目标 host 绑到隔离/专门测试环境。
-    """
-
-    # 【已废弃】安全策略强制执行，此开关不再生效（P0 整改：任何配置都
-    # 不能把权限控制整体关掉）。保留字段只为兼容旧配置文件不报错。
-    enabled: bool = Field(default=True)
-    # 未命中 host 绑定表时的默认环境：unknown / production /
-    # dedicated_test / isolated_test。默认 unknown（保守方向）
-    default_environment: str = Field(default="unknown")
-    # host 通配 → 环境，如 {"192.168.*": "isolated_test", "10.0.2.*": "dedicated_test"}
-    environments: dict[str, str] = Field(default_factory=dict)
-    # 【已废弃，P0-② 整改】配置级命令审批已整体移除——guard 不读本字段，
-    # 字段仅为兼容旧配置文件保留。审批只存在于运行期：逐请求、绑定具体
-    # 对象 URL、参数变化即重新审批（runner 的 approver 通道）。
-    approvals: dict[str, bool] = Field(default_factory=dict)
-    # 认证入口登记表（policy/auth_registry）：AUTH_BOOTSTRAP 的授权来源之一。
-    # 每条 {target, kind, url, method?, fields?, note?}——target 是 host-glob，
-    # kind ∈ login/refresh/logout/captcha，login/refresh/logout 固定 POST、
-    # captcha 固定 GET（语义方法不开放配置）。路径关键词不直接授权
-    # （guardschedule3.md），不在表里的认证端点一律 ENDPOINT_UNREGISTERED。
-    auth_endpoints: list[dict] = Field(default_factory=list)
-    # 审计日志开关（policy/audit_logger）
-    audit: bool = Field(default=True)
-
-
 class LLMConfig(BaseModel):
     """大模型接入配置（OpenAI 兼容协议）。
 
@@ -248,19 +212,7 @@ class Config(BaseModel):
     rag: RAGConfig = Field(default_factory=RAGConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     intel: IntelConfig = Field(default_factory=IntelConfig)
-    policy: PolicyConfig = Field(default_factory=PolicyConfig)
     output_dir: str = Field(default="./output")
-
-    def model_post_init(self, __context: Any) -> None:
-        # Detector 统一安全入口（第六轮整改 P0-2）需要环境绑定表做逐请求
-        # 环境判定，但探测器只拿得到 ScanConfig——把**同一个** PolicyConfig
-        # 对象共享给 scan（exclude=True 不进序列化/导出）。共享引用意味着
-        # 运行期改 policy.environments 对探测器立即可见，不存在两份漂移。
-        if getattr(self.scan, "policy", None) is None:
-            self.scan.policy = self.policy
-        # 探测器审计目录与 Runner 同源：data_dir 一变两边一起变
-        if not getattr(self.scan, "audit_dir", ""):
-            self.scan.audit_dir = self.data_dir
     data_dir: str = Field(default="./data")
 
 
@@ -456,7 +408,6 @@ def load_config(path: str | Path | None = None) -> Config:
         # 兼容旧配置里的 `ai:` 段
         _apply_section(cfg.llm, raw.get("llm") or raw.get("ai") or {})
         _apply_section(cfg.intel, raw.get("intel") or {})
-        _apply_section(cfg.policy, raw.get("policy") or {})
         for k in ("output_dir", "data_dir"):
             if raw.get(k) is not None:
                 setattr(cfg, k, raw[k])
@@ -480,6 +431,7 @@ def load_config(path: str | Path | None = None) -> Config:
     s.js_logic_enabled = _env_bool("POCS_JS_LOGIC", s.js_logic_enabled)
     s.js_logic_probe_api = _env_bool("POCS_JS_LOGIC_PROBE_API", s.js_logic_probe_api)
     s.sqli_probe_enabled = _env_bool("POCS_SQLI_PROBE", s.sqli_probe_enabled)
+    s.sqli_tiered_verify = _env_bool("POCS_SQLI_TIERED_VERIFY", s.sqli_tiered_verify)
     s.rce_probe_enabled = _env_bool("POCS_RCE_PROBE", s.rce_probe_enabled)
     s.file_read_probe_enabled = _env_bool("POCS_FILE_READ_PROBE", s.file_read_probe_enabled)
     s.file_upload_probe_enabled = _env_bool("POCS_FILE_UPLOAD_PROBE", s.file_upload_probe_enabled)
@@ -492,11 +444,6 @@ def load_config(path: str | Path | None = None) -> Config:
     s.second_pass_retest = _env_bool("POCS_SECOND_PASS_RETEST", s.second_pass_retest)
     s.verify_tls = _env_bool("POCS_VERIFY_TLS", s.verify_tls)
     s.readonly = _env_bool("POCS_READONLY", s.readonly)
-
-    p = cfg.policy
-    p.enabled = _env_bool("POCS_POLICY_ENABLED", p.enabled)
-    p.default_environment = _env_str("POCS_POLICY_ENV", p.default_environment)
-    p.audit = _env_bool("POCS_POLICY_AUDIT", p.audit)
 
     r = cfg.rag
     r.enabled = _env_bool("POCS_RAG_ENABLED", r.enabled)

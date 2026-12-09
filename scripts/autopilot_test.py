@@ -51,7 +51,8 @@ class FakeDet(ExploitProbeDetector):
         self.sent: list[str] = []
 
     async def send_request(self, url, poc=None, method="GET", headers=None, body="",
-                           capture_limit=None, *, policy_approved=False):
+                           capture_limit=None, *, policy_approved=False,
+                           injection_scope=""):
         i = len(self.sent)
         self.sent.append(url)
         b = self._bodies(i) if callable(self._bodies) else (
@@ -177,59 +178,11 @@ async def main() -> int:
     check(any("疑似注入点" in n for n in det.notes),
           "notes 里说明是疑似", f"实={det.notes}")
 
-    # ── 场景7 上传：没有审核通道 → 一个请求都不发 ────────────────
-    print("\n场景7 文件上传 · 无人工审核通道")
-    cfg_u = ScanConfig(file_upload_probe_enabled=True, upload_require_approval=True)
-    up_ops = [Op(method="POST", path="/api/upload", body_fields=["file"])]
-    det = FakeDet(cfg_u, lambda i: "ok", approver=None)
-    fs = await det.probe_upload(base, up_ops)
-    check(fs == [], "无通道时不出发现")
-    check(len(det.sent) == 0, "一个上传请求都没发", f"实={len(det.sent)}")
-    check(any("没有人工审核通道" in n for n in det.notes),
-          "notes 说明跳过原因", f"实={det.notes}")
-    check(det.stats["upload"]["skipped"] == len(up_ops), "统计记为 skipped")
-
-    # ── 场景8 上传：人工拒绝 → 不发 ──────────────────────────────
-    print("\n场景8 文件上传 · 人工拒绝")
-    seen_desc: list[str] = []
-
-    async def deny(desc: str) -> bool:
-        seen_desc.append(desc)
-        return False
-
-    det = FakeDet(cfg_u, lambda i: "ok", approver=deny)
-    fs = await det.probe_upload(base, up_ops)
-    check(fs == [] and len(det.sent) == 0, "拒绝后不发请求", f"实={len(det.sent)}")
-    check(len(seen_desc) == 1, "每个接口都问了一次", f"实={len(seen_desc)}")
-    d0 = seen_desc[0] if seen_desc else ""
-    check("上传" in d0 and "fp_" in d0, "审核文案写明了动作与文件名", d0[:80])
-    check("手工清理" in d0, "审核文案提醒了会留下文件", d0[:80])
-    check(any("拒绝" in n for n in det.notes), "notes 记录了拒绝")
-
-    # ── 场景9 上传：人工放行 → 只发一次 ──────────────────────────
-    print("\n场景9 文件上传 · 人工放行")
-    async def allow(desc: str) -> bool:
-        return True
-
-    det = FakeDet(cfg_u, lambda i: "ok", approver=allow)
-    fs = await det.probe_upload(base, up_ops)
-    check(len(det.sent) == 1, "放行后发了 1 次上传", f"实={len(det.sent)}")
-    check(det.stats["upload"]["attempted"] == 1, "统计记为 attempted")
-
-    # ── 场景10 审核通道抛异常 → 按拒绝处理 ───────────────────────
-    print("\n场景10 审核通道异常 → 按拒绝处理（fail closed）")
-    async def boom(desc: str) -> bool:
-        raise RuntimeError("input closed")
-
-    det = FakeDet(cfg_u, lambda i: "ok", approver=boom)
-    fs = await det.probe_upload(base, up_ops)
-    check(len(det.sent) == 0, "异常时不发请求", f"实={len(det.sent)}")
-    check(any("审核通道异常" in n for n in det.notes), "notes 记录了异常", f"实={det.notes}")
-
     # ── 场景11 开关关掉 → 上传仍被禁 ─────────────────────────────
     print("\n场景11 file_upload_probe_enabled=false 时仍不上传")
     cfg_off = ScanConfig(file_upload_probe_enabled=False, upload_require_approval=True)
-    det = FakeDet(cfg_off, lambda i: "ok", approver=allow)
+    up_ops = [Op(method="POST", path="/api/upload", body_fields=["file"])]
+    det = FakeDet(cfg_off, lambda i: "ok", approver=None)
     fs = await det.probe_upload(base, up_ops)
     check(fs == [] and len(det.sent) == 0, "开关关闭时不发请求")
 
@@ -295,8 +248,8 @@ async def main() -> int:
     fake = types.ModuleType("core.scheduler")
 
     class FakeSched:
-        def __init__(self, cfg, approver=None):
-            built.append(approver)
+        def __init__(self, cfg):
+            built.append(cfg)
 
         async def scan(self, target, verbose=True):
             r = ScanResult(target=target)
@@ -322,7 +275,7 @@ async def main() -> int:
         builtins.input = lambda *a, **k: "y"
         await repl._autopilot()
         check(len(built) == 1, "确认后构造了 Scheduler 并跑了一次", f"实={built}")
-        check(built and built[0] is not None, "全自动把审核通道传给了 Scheduler")
+        check(built and built[0] is not None, "全自动把配置传给了 Scheduler")
         check(len(sess.result.assets) == 1, "资产并回会话", f"实={len(sess.result.assets)}")
         check(len(sess.result.findings) == 1, "发现并回会话")
         check(len(sess.result.fingerprints) == 1, "指纹并回会话")

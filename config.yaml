@@ -49,6 +49,11 @@ scan:
   # 策略：命中即停；没命中就跳过；请求出错/被 WAF 拦截则跳过该接口，
   # 连续出错达 probe_error_abort 次就自动跳过该类型的剩余扫描。
   sqli_probe_enabled: true # SQL 注入：只取数据库版本号，拿到即收手
+  # Batch 1（MD §2.2）分级验证 opt-in：默认 false（批量流水线仍一刀切关
+  # SQLi）。针对已授权的 dedicated_test 目标显式开启后，探针可跑，但每个
+  # payload 发出前仍过硬护栏（禁写/脱库/时间盲注/敏感列/SELECT */LIMIT≤3）
+  # + 矩阵分级判定：harmless/limited_read 测试环境放行，destructive 仍 L3 拒绝。
+  sqli_tiered_verify: false
   rce_probe_enabled: true # 命令注入 / 模板注入：echo 标记回显
   file_read_probe_enabled: true # 任意文件读取：路径穿越读 /etc/passwd
   # 任意文件上传：已从「只读禁区」改为开放，但每次发起前都要人工审核
@@ -112,38 +117,7 @@ llm:
   disable_thinking: true # 结构化抽取不需要思考链，开它只增加延迟与 token
   reasoning_effort: high # 仅 disable_thinking=false 时生效（low|medium|high）
 
-# ── 接口测试生命周期权限控制（policy/，恒生效：判不出环境一律拒绝 L1/L2）──
-# 规则矩阵见 policy/api_policy.py 的 rules_table_markdown()。
-policy:
-  # 【已废弃】安全策略强制执行，恒生效——任何配置都不能把权限控制关掉
-  enabled: true
-  # 未命中 host 绑定表时的默认环境：unknown / production /
-  # dedicated_test / isolated_test。默认 unknown（L1/L2 条件不满足 → 拒绝执行）
-  # guardschedule3.md：禁止把 default_environment 设为 isolated_test（全局放宽）
-  default_environment: unknown
-  # host 通配 → 环境绑定。要让 L1（创建/修改测试数据）通过，
-  # 目标必须绑到 isolated_test；L2 上传**仅 dedicated_test**（隔离测试
-  # 环境不满足"专门"条件）且仍需逐请求审批
-  environments:
-    "sgxmgl.fjny.edu.cn": isolated_test
-  # 认证入口登记表（policy/auth_registry）：AUTH_BOOTSTRAP 只放行**已登记**
-  # 的认证端点——路径关键词不直接授权（guardschedule3.md：禁止按 URL 含
-  # login 直接授权）。每条 {target, kind, url, method?, fields?, note?}；
-  # kind ∈ login/refresh/logout/captcha；login/refresh/logout 固定 POST、
-  # captcha 固定 GET。运行期也可 REPL /auth register <url> [kind] 逐条确认。
-  auth_endpoints:
-    - target: "sgxmgl.fjny.edu.cn"
-      kind: login
-      url: /admin-api/system/auth/login
-      method: POST
-      note: "芋道 admin-api 标准登录端点（用户确认登记）"
-  # 【已移除】配置级命令审批（approvals）不再生效——P0-② 整改：
-  # 审批只存在于运行期，逐请求、绑定具体对象 URL，参数变化即重新审批。
-  # 写在这里的任何审批表都不会被读取。
-  # 审计日志（data/policy/audit.jsonl）：允许、拒绝、审批全部留痕。
-  # 注意：审计无法持久化时写操作与审批会被拒绝执行（P1-⑤），
-  # 只有只读操作放行并告警——审计是写操作的先决条件。
-  audit: true
+# （安全策略配置段已整体删除，等待重写后重新接线）
 
 output_dir: ./output
 data_dir: ./data

@@ -262,9 +262,8 @@ class _WorkflowMixin:
         if getattr(self, "runner", None) is None:
             print("当前没有可用的工具运行期（Agent 未启动）。切换 /agent on 后重试。")
             return
-        audit = getattr(self.runner, "policy_audit", None)
         w = WorkRunner(self.session, self.runner,
-                       approvals=self.plan_approvals, audit=audit)
+                       approvals=self.plan_approvals, audit=None)
         try:
             report = asyncio.run(w.run(plan, token))
         except WorkDenied as exc:
@@ -274,7 +273,6 @@ class _WorkflowMixin:
             return
         print(report.render())
         print(f"\n审计摘要：{report.audit_summary()}")
-        print(f"审计文件：{getattr(audit, 'path', '（不可用）')}")
         self._plan_token = ""
         if report.state is not WorkflowState.COMPLETED:
             print("  提示：失败/被拦的步骤没有执行任何请求；依赖它们的步骤已跳过。")

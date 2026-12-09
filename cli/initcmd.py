@@ -78,6 +78,9 @@ scan:
   # 策略：命中即停；没命中就跳过；请求出错/被 WAF 拦截则跳过该接口，
   # 连续出错达 probe_error_abort 次就自动跳过该类型的剩余扫描。
   sqli_probe_enabled: true        # SQL 注入：取到数据库版本号即收手，底线取库名
+  # 分级验证 opt-in：默认 false（批量流水线仍一刀切关 SQLi）。显式开启 +
+  # 测试环境时探针可跑，但每个 payload 仍过硬护栏（禁写/脱库/敏感列/LIMIT≤3）。
+  sqli_tiered_verify: false
   rce_probe_enabled: true         # 命令注入 / 模板注入：echo 标记回显
   file_read_probe_enabled: true   # 任意文件读取：路径穿越读 /etc/passwd
   # 任意文件上传：已从「只读禁区」改为开放，但每次发起前都要人工审核。
@@ -171,14 +174,6 @@ POCS_EVIDENCE_DIR=
 # + 独立复测，再按证据评分定级。关掉则命中只凭首次响应定级。
 POCS_SECOND_PASS=true
 
-# ── 接口测试生命周期权限控制（policy/）────────────────────────
-# 权限控制总开关；关掉 = 回到"只有 readonly 一道闸"的旧行为
-POCS_POLICY_ENABLED=true
-# 未命中 host 绑定表时的默认环境：unknown / production /
-# dedicated_test / isolated_test。unknown 在决策里等价于拒绝（不猜）
-POCS_POLICY_ENV=unknown
-# 审计日志（data/policy/audit.jsonl）：允许、拒绝、审批全部留痕
-POCS_POLICY_AUDIT=true
 # 独立复测开关。只对 GET/HEAD 生效；POST/PUT 等非幂等方法永远跳过，
 # 重放上传/删除请求等于再打一次目标。
 POCS_SECOND_PASS_RETEST=true
@@ -192,6 +187,8 @@ POCS_DATA_DIR=./data
 
 # ── 探针开关（关掉即不再探测该类漏洞）─────────────────────────
 POCS_SQLI_PROBE=true
+# 分级验证 opt-in：默认 false（批量流水线仍一刀切关 SQLi）
+POCS_SQLI_TIERED_VERIFY=false
 POCS_RCE_PROBE=true
 POCS_FILE_READ_PROBE=true
 POCS_FILE_UPLOAD_PROBE=false

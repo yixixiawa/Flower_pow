@@ -40,17 +40,8 @@ class _SessionMixin(_Base):
         return journal_root(self.cfg.data_dir)
 
     def _policy_env(self) -> str:
-        """当前目标的测试环境（归档 meta 用）。
-
-        取策略层**现算**的结果，不在归档里另立一套判定——否则同一目标在
-        审计与归档里会显示成两个环境。判不出来就是 unknown，不猜。
-        """
-        try:
-            if self.runner is not None and self.session.target:
-                return str(self.runner.policy_guard.environment_for(self.session.target))
-        except Exception:  # noqa: BLE001 - 环境判定失败按未知处理
-            pass
-        return str(getattr(self.cfg.policy, "default_environment", "") or "unknown")
+        """归档 meta 的环境字段（安全策略拆除后不再判定，留空待重写）。"""
+        return ""
 
     def _journal_event(self, event_type: str, **kw):
         """给本会话记一条归档事件（归档未绑定时什么都不做）。"""

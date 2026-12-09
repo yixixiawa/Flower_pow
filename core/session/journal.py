@@ -1328,32 +1328,6 @@ def record_tool_result(
     )
 
 
-def record_policy(
-    session: Any,
-    *,
-    decision: str,
-    command: str = "",
-    level: str = "",
-    category: str = "",
-    url: str = "",
-    reason: str = "",
-    signals: list[str] | None = None,
-) -> JournalEvent | None:
-    return record(
-        session,
-        "POLICY_DECISION",
-        content=reason,
-        policy_decision=str(decision or "").upper(),
-        extra={
-            "command": command,
-            "level": level,
-            "category": category,
-            "url": url,
-            "signals": list(signals or [])[:6],
-        },
-    )
-
-
 __all__ = [
     "EVENT_TYPES",
     "EventJournal",
@@ -1365,7 +1339,6 @@ __all__ = [
     "open_journal",
     "prune",
     "record",
-    "record_policy",
     "record_tool_call",
     "record_tool_result",
     "search_all",

@@ -21,9 +21,7 @@ COMMANDS = [
     # 本地文件 + Plan/Work 工作流
     "/read", "/files", "/plan", "/approve", "/work", "/reject",
     # 分级权限管理
-    "/guard",
     # 认证入口登记表（策略配置驱动授权）
-    "/auth",
 ]
 
 BANNER = """
@@ -76,23 +74,9 @@ Ctrl+C：输入框里有文字时清空文字（不退出），空输入时退�
   /quit         退出（自动保存；空会话不保存）
 
 分级权限管理（查看规则 → 管理运行模式 → 按具体操作审批）：
-  /guard            默认展示 L0..L3 / UNKNOWN 各级规则与当前状态
-  /guard status     目标 / 环境 / 身份 / 只读模式 / 待审批明细
-  /guard L0..L3     只查看该级规则（**不是解锁开关**；L3 展示最高风险警告）
-  /guard pending    待审批请求清单（编号 / 操作 / 目标 / 剩余有效期）
-  /guard approve <id>   审批该具体请求（一次性票据，内容变化即失效）
-  /guard deny <id>      拒绝该请求
-  /guard revoke <id>    撤销已签发未消费的票据
-  /guard readonly on|off   运行期只读开关（退出只读**不突破权限矩阵**）
 
 认证入口登记表（授权只来自登记——路径关键词不直接授权）：
-  /auth list        当前目标已登记的认证入口（配置段 + 用户登记 + 接口清单）
-  /auth register <url> [kind]   登记一条认证入口（kind: login|refresh|logout|
                     captcha，默认 login；login/refresh/logout 固定 POST，
-                    captcha 固定 GET），持久化到 data/policy/auth_endpoints.yaml
-  /auth remove <url> [kind]     从用户登记里注销一条（配置段请改 config.yaml）
-  /auth candidates <url>        只识别不授权：看这个 URL 的路径像哪类认证端点
-  /auth raw         查看用户登记文件的原始内容
 
 本地文件与计划（读文件 → 出计划 → 确认 → 执行）：
   /read <路径>      授权并读取一个本地文件（路径必须由你给出，不做全盘扫描）

@@ -124,14 +124,9 @@ def pick_captcha_endpoint(assets: list[Asset]) -> Asset | None:
 class Authenticator:
     """按接口清单元数据完成登录。
 
-    ``precheck`` 是本模块**唯一的网络出口闸门**：调用方（Runner /
-    Planner）注入一个 ``(url, method, body) -> 拒因文本`` 的可调用对象，
-    每个真实请求（验证码 GET、登录 POST）发出前都会过它。没有 precheck
-    就等于"绕过统一策略"——所以生产路径一律注入，测试以外不提供默认值。
-
-    为什么不在这里直接 import policy：``core.auth`` 被 runner、planner、
-    detector 多处引用，policy 又要引用 ``core.proxy``，硬绑会形成环。
-    注入式设计让"每个请求都要过闸"这件事对调用方可见、可测。
+    ``precheck`` 是可选的回调：调用方可注入 ``(url, method, body) -> 拒因文本``，
+    在每个真实请求（验证码 GET、登录 POST）发出前过滤。安全策略拆除后
+    调用方不再注入，重写时可按新设计重新接线。
     """
 
     def __init__(self, cfg, verbose: bool = False, precheck=None) -> None:

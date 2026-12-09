@@ -258,7 +258,6 @@ class _LoopMixin(_Base):
             parts = raw.split()
             self._assets(parts[1] if len(parts) > 1 else "")
             return True
-        if low.startswith("/auth"):
             self._auth(raw.split(maxsplit=1)[1] if " " in raw.strip() else "")
             return True
         if low in ("/findings", "/f"):
@@ -359,9 +358,6 @@ class _LoopMixin(_Base):
         if low.startswith("/readonly"):
             self._set_readonly(raw)
             return True
-        # ── /guard 分级权限管理 ───────────────────────────────────
-        if low == "/guard" or low.startswith("/guard "):
-            self._guard(raw.partition(" ")[2] if " " in raw else "")
             return True
         # ── 本地文件 + Plan/Work ──────────────────────────────────
         if low.startswith("/read") and not low.startswith("/readonly"):

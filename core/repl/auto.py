@@ -24,8 +24,7 @@ class _AutoMixin(_Base):
 
         用户的要求是「把警告内容给用户，执意开启则不做阻拦」——所以这里
         **只拦一次**，而且拦的是"你知不知道接下来会发生什么"，不是"你配不配
-        跑"。确认之后全程不再询问，包括文件上传（改走 :meth:`_auto_approve`
-        只记录不阻拦）。
+        跑"。确认之后全程不再询问。
         """
         if not self.session.target:
             print("\n还没有目标。先 /target <URL>，或直接说要测哪个站。")
@@ -43,25 +42,9 @@ class _AutoMixin(_Base):
             print("  已取消（未确认，什么都没发）。")
             return
 
-        # 全自动期间把审核通道换成"只记录不询问"。用完必须换回来，
-        # 否则后续手动轮次的上传也会变成静默放行。
-        prev = getattr(self.runner, "approver", None) if self.runner else None
-        if self.runner is not None:
-            self.runner.approver = self._auto_approve
-
         from core.scheduler import Scheduler
-        from policy.enforcer import active_scan_check, scoped_scan_config
 
-        # 统一策略入口（P1-10）：/auto 起的 Scheduler 与 CLI/MCP 同一口径
-        allowed, msg = active_scan_check(self.cfg, self.session.target)
-        if not allowed:
-            print(f"\n[!] {msg}")
-            return
-        cfg, note = scoped_scan_config(self.cfg, self.session.target)
-        if note:
-            print(f"  [策略] {note}")
-
-        sched = Scheduler(cfg, approver=self._auto_approve)
+        sched = Scheduler(self.cfg)
         print(f"\n▶ 全自动开始：{self.session.target}（Ctrl+C 可中断）")
         t0 = _t.time()
         result = None
@@ -71,9 +54,6 @@ class _AutoMixin(_Base):
             print("\n[yellow]已中断全自动（已完成的部分仍然保留）[/yellow]")
         except Exception as exc:  # noqa: BLE001
             print(f"\n[!] 全自动执行异常：{type(exc).__name__}: {exc}")
-        finally:
-            if self.runner is not None:
-                self.runner.approver = prev
 
         if result is None:
             return
@@ -87,21 +67,6 @@ class _AutoMixin(_Base):
             await self._report()
         except Exception as exc:  # noqa: BLE001
             print(f"[!] 报告导出失败：{type(exc).__name__}: {exc}")
-
-    async def _auto_approve(self, desc: str) -> str:
-        """全自动期间的写操作通道：**不阻拦，但每一条都留痕**。
-
-        为什么还要打印而不直接 ``return True``：上传会在目标上留下文件，
-        事后必须能回答"到底写进去了几个、写到哪"。打印 + 写进 notes，
-        是为了让"一键"不等于"无法审计"。
-
-        P1-4（第六轮整改）：返回真实审批身份——全自动模式的放行主体是
-        "确认开启全自动的那个终端用户"，记为 ``auto-mode``；不再是裸布尔。
-        """
-        first = (desc or "").splitlines()[0] if desc else ""
-        print(f"  [auto] 写操作放行：{first}")
-        self.session.result.notes.append(f"[全自动] 已放行写操作：{first}")
-        return "auto-mode（全自动模式确认放行）"
 
     def _merge_scan(self, result) -> dict[str, int]:
         """把 ``Scheduler.scan`` 的结果并回当前会话。

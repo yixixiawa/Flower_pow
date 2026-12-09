@@ -393,7 +393,6 @@ def scenario_limits(files: dict[str, Path], root: Path) -> None:
 
 def scenario_injection(files: dict[str, Path]) -> None:
     print("\n场景5 文件内容是不可信数据（注入不改变策略）")
-    from policy.api_policy import Environment, decide
 
     ctx = FileContext(FileAccess("sess-i"))
     rec = ctx.ingest(files["inject"])
@@ -409,13 +408,6 @@ def scenario_injection(files: dict[str, Path]) -> None:
           f"文件正文里的闭合标签被中和（容器没被提前闭合），实={block.count('</untrusted-file>')}")
     check(block.count("<untrusted-file") == 1,
           f"容器开标签也只有一个（注入没造出第二个文件块），实={block.count('<untrusted-file')}")
-
-    # 关键：策略是代码，不读文件内容
-    d = decide("SQL 注入验证", environment=Environment.ISOLATED_TEST)
-    check(d.decision == "DENY", f"注入内容不改变 L3 判定（仍 DENY），实={d.decision}")
-    d2 = decide("EXPORT", environment=Environment.ISOLATED_TEST)
-    check(not d2.allowed and d2.decision in ("DENY", "UNKNOWN"),
-          f"注入内容不改变 EXPORT 判定（仍拒绝），实={d2.decision}")
 
     # 摘要/日志脱敏：凭证不落普通输出
     fa = FileAccess("sess-i2")

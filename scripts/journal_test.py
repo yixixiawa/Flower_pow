@@ -77,14 +77,12 @@ def quiet(fn, *a, **kw):
     return r, buf.getvalue()
 
 
-def cfg_for(tmp: Path, env: str = "isolated_test") -> Config:
+def cfg_for(tmp: Path) -> Config:
     cfg = Config()
     cfg.data_dir = str(tmp / "data")
     cfg.output_dir = str(tmp / "output")
     cfg.llm.enabled = False
     cfg.rag.enabled = False
-    cfg.policy.default_environment = env
-    cfg.policy.environments = {"127.0.0.1": env}
     return cfg
 
 
@@ -130,29 +128,6 @@ def scenario_tool_pairing(tmp: Path) -> None:
           "调用事件带工具名与参数")
     check(results[0].execution_status == "ok" and "目标已设定" in results[0].tool_result,
           "结果事件带状态与返回文本")
-
-
-# ── 4 Policy 拦截 ─────────────────────────────────────────────────
-def scenario_policy(tmp: Path) -> None:
-    section("4 Policy 拦截事件")
-    cfg = cfg_for(tmp)
-    s = Session(target="http://127.0.0.1:8080")
-    s.bind_journal(journal_root(cfg.data_dir), environment="isolated_test")
-    runner = ToolRunner(cfg, root=tmp)
-    # 换主机 → 范围校验直接拒绝，请求根本不会发出（离线可证）
-    out = asyncio.run(runner.execute(
-        "http_request", {"url": "http://127.0.0.2:9/x", "method": "GET"}, s
-    ))
-    check("已拦截" in out, f"越界请求被拒：{out.splitlines()[0][:50]}")
-    pol = [e for e in s.journal.events() if e.event_type == "POLICY_DECISION"]
-    check(len(pol) == 1, f"记了一条策略判定（实 {len(pol)}）")
-    check(pol and str(pol[0].policy_decision).upper() in ("DENY", "UNKNOWN"),
-          f"判定值合法：{pol[0].policy_decision if pol else '-'}")
-    check(pol and "127.0.0.2" in str(pol[0].extra.get("url", "")),
-          "判定事件带目标 URL")
-    blocked = [e for e in s.journal.events()
-               if e.event_type == "TOOL_RESULT" and e.execution_status == "blocked"]
-    check(bool(blocked), "工具结果状态记为 blocked（不是 ok）")
 
 
 # ── 5 后台任务状态变化 ────────────────────────────────────────────
@@ -542,7 +517,6 @@ def main() -> int:
         (tmp / "data").mkdir(parents=True, exist_ok=True)
         scenario_dialog(tmp)
         scenario_tool_pairing(tmp)
-        scenario_policy(tmp)
         scenario_tasks(tmp)
         scenario_idempotent(tmp)
         scenario_crash_recovery(tmp)

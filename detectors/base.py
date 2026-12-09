@@ -156,175 +156,6 @@ class Detector(ABC):
         self._soft404_bodies: list[str] = []
         self._client: httpx.AsyncClient | None = None
         self._client_proxy: str | None = None
-        # ── 统一安全入口（第六轮整改 P0-2/P0-5）──────────────────────
-        # 每条请求发出前过策略检查：目标范围 + 操作分类 + 环境绑定，
-        # 禁止"只靠 Runner 工具名检查"——批量 POC 的每一条请求都在这里
-        # 受约束。被拦请求不触网，转为带 error 的 Evidence 返回。
-        self._policy_guard = None          # 懒创建 RequestGuard
-        self._policy_bound: str = ""       # 首个请求绑定范围（scheme://netloc）
-        self.policy_blocked = 0            # 被策略拦截的请求数（可观测）
-        self.policy_notes: list[str] = []  # 拦截原因（进探测器 notes / 报告）
-        # 当前探测类别（sqli/rce/fileread/upload）——批量 sweep 时由探测
-        # 器写入，作为 POC 声明维度进分类（payload 编码与否都逃不过类别）。
-        self._current_kind = ""
-        # 策略审计（Detector 层拦截必须与 Runner 同源落盘，否则"探测器
-        # 批量打点被拦"在审计里看不见）。懒创建，失败不影响扫描。
-        self._policy_audit = None
-        # 单次请求最多跟随多少跳重定向。每一跳都要重新过策略检查
-        # （跨主机/跨端口的重定向不得被跟随）。
-        self._MAX_REDIRECTS = 5
-        # 写操作（上传）的人工审批通道：ExploitProbeDetector 注入；
-        # None = 无通道 → REVIEW 类请求一律拦截。
-        self.approver = None
-
-    # ── 统一安全入口 ─────────────────────────────────────────────
-    def _policy_scope_bind(self, url: str) -> str:
-        """把首个请求的目标绑定为授权范围（scheme://netloc）。
-
-        检测器实例通常只服务一个目标；绑定后任何跨主机/跨端口请求都
-        按出界拒绝（与 runner 闸门的 in_scope 同一把尺子）。
-        """
-        if self._policy_bound:
-            return self._policy_bound
-        try:
-            p = urlparse(url if "://" in url else f"http://{url}")
-            self._policy_bound = f"{(p.scheme or 'http').lower()}://{p.netloc.lower()}"
-        except ValueError:
-            self._policy_bound = ""
-        return self._policy_bound
-
-    def _audit_deny(
-        self, url: str, method: str, command: str, category: str,
-        decision: str, reason: str,
-    ) -> None:
-        """把 Detector 层的拒绝写进与 Runner 同一份审计。
-
-        为什么必须写：批量探测被拦时，调用方拿到的是 ``Evidence.error``，
-        一旦这个对象没进报告，事后就只剩"扫描没产出"这一种解释。
-        审计是唯一能证明"拦了、拦的是哪一条"的地方。写失败静默——
-        审计是旁路，不能反过来把扫描卡死（与 PolicyAudit 的设计一致）。
-        """
-        try:
-            if self._policy_audit is None:
-                from policy.audit_logger import PolicyAudit
-
-                root = str(getattr(self.cfg, "audit_dir", "") or "./data")
-                enabled = bool(getattr(getattr(self.cfg, "policy", None), "audit", True))
-                self._policy_audit = PolicyAudit(root, enabled=enabled)
-            host = ""
-            try:
-                host = urlparse(url or "").hostname or ""
-            except ValueError:
-                host = ""
-            self._policy_audit.log(
-                "deny",
-                command=command,
-                decision=decision or "DENY",
-                category=category,
-                url=url,
-                reason=reason,
-                extra={
-                    "gateway": "detector",
-                    "method": (method or "").upper(),
-                    "identity": f"anonymous@{host}" if host else "",
-                },
-            )
-        except Exception:  # noqa: BLE001 —— 审计失败不得影响扫描
-            pass
-
-    def _blocked(
-        self, url: str, method: str, command: str, category: str,
-        decision: str, reason: str,
-    ) -> str:
-        self._audit_deny(url, method, command, category, decision, reason)
-        return reason
-
-    async def _policy_check(
-        self, url: str, method: str, body: str, poc: "POC | None" = None,
-        *, policy_approved: bool = False,
-    ) -> str:
-        """逐请求策略检查。返回 "" 放行，否则返回拦截原因文本。
-
-        **直接调用 RequestGuard.check_request**（第七轮整改）——探测器的
-        判定与 Runner 是同一段代码，不是"同一套模块里的另一个简化版"：
-
-        * 目标 URL 合法性（协议/端口/字符）→ 非法即拦；
-        * 首请求绑定范围，后续请求必须 in_scope（跨主机/端口出界即拦）；
-        * 七维度分类 → 矩阵决策（L3 任何环境都拦，unknown 只放行明确只读）；
-        * AUTH 分类落 AUTH_BOOTSTRAP 受限通道（探测器没有接口清单 →
-          无登记入口 → 拒绝）；
-        * REVIEW（L2 上传/删除，测试环境）→ 仅当 ``policy_approved``
-          （Runner 闸门已对该次请求完成逐请求人工审批）为真才放行。
-
-        **每一次拒绝都写审计**（:meth:`_audit_deny`）——探测器是批量
-        打点，这里漏一条审计，事后就说不清"哪些请求被拦了"。
-        """
-        from policy.api_policy import ApiCategory, Decision
-        from policy.request_guard import (
-            GuardContext,
-            RequestGuard,
-            in_scope,
-            validate_target_url,
-        )
-
-        if self._policy_guard is None:
-            self._policy_guard = RequestGuard(self.cfg)
-        guard = self._policy_guard
-        method_u = (method or "GET").upper()
-        try:
-            url_n = validate_target_url(url)
-        except ValueError as exc:
-            return self._blocked(
-                url, method_u, "", ApiCategory.UNKNOWN, "DENY",
-                f"目标 URL 非法：{exc}",
-            )
-        bound = self._policy_scope_bind(url_n)
-        if bound and not in_scope(url_n, bound):
-            return self._blocked(
-                url_n, method_u, "", ApiCategory.UNKNOWN, "DENY",
-                f"请求目标超出本检测器绑定的范围（{bound}）",
-            )
-        # **同一策略入口**（第七轮整改）：不再在这里复制"分类 + decide"，
-        # 直接走 RequestGuard.check_request——AUTH 分类也会落到 AUTH_BOOTSTRAP
-        # 判定。授权只来自登记（guardschedule3.md）：探测器没有接口清单，
-        # 但**登记表**（config policy.auth_endpoints / 用户确认）按绑定目标
-        # 匹配后同样算已登记入口——否则 Runner 闸门放行、发送层再拦一次，
-        # 会出现"同一请求两个结论"的分裂。范围/环境/身份/明确只读的判定
-        # 全部由 guard 内部完成，探测器只提供绑定目标与 POC 声明。
-        from policy import auth_registry
-
-        ctx = GuardContext(
-            target_id=bound,
-            bound_target=bound,
-            environment=guard.environment_for(url_n),
-            identity_bound=bool(bound),
-            identity=f"detector|{bound or '-'}",
-            # 频率计数责任（guardschedule5 第三章第 6 条）：检测器是**批量
-            # 打点**，它发出的凭证提交与 Runner/Planner 的一次登录不是同一
-            # 个请求，因此用自己的桶（``detector|<目标>``）计数——不共享、
-            # 也不占用会话的登录配额，避免"探测器把登录预算烧掉"或同一
-            # 请求被两处各扣一次。计数点仍在 AuthBootstrap.check 里，
-            # 没有被关闭（第 7 条：不得靠关闭 Detector 策略检查来省计数）。
-            session_id=f"detector|{bound or '-'}",
-            auth_entries=auth_registry.entries_for(self.cfg, bound),
-            credentials_present=False,
-        )
-        d = guard.check_request(
-            url_n, method=method_u, body=body,
-            poc_hint=(poc.id if poc is not None else "") or self._current_kind,
-            ctx=ctx,
-        )
-        if d.decision == Decision.ALLOW:
-            return ""
-        if d.decision == Decision.REVIEW and policy_approved:
-            # 上传/删除类 REVIEW：Runner 闸门已对该次请求完成逐请求
-            # 人工审批（一次性票据），凭该放行标记通过。L3/DENY/UNKNOWN
-            # 不受此影响（decide 对它们根本不返回 REVIEW）。
-            return ""
-        return self._blocked(
-            url_n, method_u, d.command, d.category or "", d.decision,
-            f"权限矩阵拒绝：{d.command or '未知操作'} → {d.decision}（{d.reason}）",
-        )
 
     # ── HTTP 客户端 ──────────────────────────────────────────────
     def client(self, url: str = "") -> httpx.AsyncClient:
@@ -404,6 +235,7 @@ class Detector(ABC):
         capture_limit: int | None = None,
         *,
         policy_approved: bool = False,
+        injection_scope: str = "",
     ) -> Evidence:
         """发一个请求并抓取证据。**任何网络异常都转为 Evidence.error，不抛出。**
 
@@ -412,26 +244,10 @@ class Detector(ABC):
         的 license 注释——压缩 bundle 动辄几百 KB，接口路径全在后面。
         JS 分析传 ``cfg.js_max_bytes``（默认 2MB）。
 
-        **统一安全入口（第六轮整改 P0-2/P0-5）**：发出前过
-        :meth:`_policy_check`——目标范围 + 操作分类 + 环境绑定逐请求
-        约束，被拦请求不触网，返回带 ``error`` 的 Evidence（error 以
-        ``【策略拦截】`` 开头，调用方可识别）；拦截计数与原因进
-        ``policy_blocked`` / ``policy_notes``。
-        ``policy_approved`` 仅用于上传类 REVIEW（探测器 approver 已对
-        该次上传逐请求人工审批后传入），不能放行 L3/DENY/UNKNOWN。
+        （安全策略闸门已拆除等待重写；``policy_approved`` /
+        ``injection_scope`` 参数暂留以兼容调用方，当前不参与判定。）
         """
-        # ── 策略前置：被拦请求根本不建客户端、不触网 ──────────────────
-        # 有效性方法先定（POC 声明的 method 优先），分类按真实要发的请求算
         method = (poc.request.method if poc else method) or method
-        block = await self._policy_check(
-            url, method, body, poc, policy_approved=policy_approved,
-        )
-        if block:
-            self.policy_blocked += 1
-            self.policy_notes.append(f"{method} {url[:80]} → {block[:160]}")
-            ev = Evidence(url=url, method=method, request_headers=dict(headers or {}))
-            ev.error = f"【策略拦截】{block}"
-            return ev
         req_headers = dict(poc.request.headers if poc else {})
         req_headers.update(headers or {})
 
@@ -469,20 +285,6 @@ class Detector(ABC):
                 # 303/302/301 → 浏览器语义会改成 GET；307/308 保留方法与请求体
                 nxt_method = cur_method if resp.status_code in (307, 308) else "GET"
                 nxt_body = cur_body if nxt_method == cur_method else ""
-                block = await self._policy_check(
-                    nxt, nxt_method, nxt_body, poc,
-                    policy_approved=policy_approved,
-                )
-                if block:
-                    self.policy_blocked += 1
-                    self.policy_notes.append(f"重定向 {nxt[:80]} → {block[:160]}")
-                    ev.error = f"【策略拦截】重定向目标被拒绝：{block}"
-                    ev.status_code = resp.status_code
-                    ev.response_headers = {
-                        k.lower(): v for k, v in resp.headers.items()
-                    }
-                    ev.elapsed_ms = int((time.perf_counter() - started) * 1000)
-                    return ev
                 hops += 1
                 cur_url, cur_method, cur_body = nxt, nxt_method, nxt_body
                 resp = await client.request(

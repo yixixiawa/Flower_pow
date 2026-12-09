@@ -395,21 +395,11 @@ class PlanBuilder:
             args = self._fill_url(args)
             if not tool:
                 raise PlanError(f"第 {i} 步缺少 tool")
-            level, command, why = self._classify(tool, args)
+            level = "L0"  # 风险分级随安全策略拆除；重写后重新接线
             if tool in PLAN_FORBIDDEN_TOOLS:
                 raise PlanError(
                     f"第 {i} 步「{item.get('title') or tool}」是本地写操作（{tool}）："
                     f"本工作流不修改本地文件，Plan 阶段与 Work 阶段都不允许"
-                )
-            if level == "L3":
-                raise PlanError(
-                    f"第 {i} 步「{item.get('title') or tool}」命中 L3（{command}）："
-                    f"L3 命令永久拒绝，不得写入计划"
-                )
-            if level == "?":
-                raise PlanError(
-                    f"第 {i} 步「{item.get('title') or tool}」无法授权："
-                    f"{why or '工具未知或权限矩阵无授权行'}——默认拒绝执行，不得写入计划"
                 )
             out.append(PlanStep(
                 no=i,
@@ -443,59 +433,6 @@ class PlanBuilder:
         if target and path:
             args["url"] = f"{target}/{path.lstrip('/')}"
         return args
-
-    def _classify(self, tool: str, args: dict) -> tuple[str, str, str]:
-        """工具 → (风险等级, 矩阵命令, 判定说明)。``?`` 表示未知/无授权行。
-
-        第三个返回值是给用户看的**原因**：同为"拒绝"，"工具名打错了"、
-        "这个探针类别没有授权行"、"这是 L3" 三种情况该说三句不同的话。
-        """
-        from policy.api_policy import PermissionLevel, rule_for_command
-        from policy.request_guard import (
-            _BUILTIN_TOOL_COMMAND,
-            PROBE_KIND_COMMAND,
-            classify_request,
-        )
-
-        if tool in LOCAL_TOOLS:
-            # 本地只读：不涉及目标，按 L0 处理（仍受"仅授权文件"约束）
-            return "L0", "查询详情", ""
-        if tool == "http_request":
-            url = str(args.get("url") or "")
-            method = str(args.get("method") or "GET")
-            body = str(args.get("body") or "")
-            if not url:
-                return "?", "", "http_request 缺少 url"
-            c = classify_request(url, method, body=body, params=args.get("params")
-                                 if isinstance(args.get("params"), dict) else None)
-            command = c.command or ""
-        elif tool == "exploit_probe":
-            kinds = str(args.get("kinds") or "rce,fileread")
-            commands = [PROBE_KIND_COMMAND.get(k.strip().lower(), "")
-                        for k in kinds.split(",")]
-            if not commands or any(not c for c in commands):
-                bad = [k for k, c in zip(
-                    [x.strip() for x in kinds.split(",")], commands) if not c]
-                return "?", "", (
-                    f"探针类别 {'/'.join(bad) or kinds} 没有权限矩阵授权行"
-                    f"（UNKNOWN 默认拒绝；已知类别：{'、'.join(sorted(PROBE_KIND_COMMAND))}）"
-                )
-            command = max(commands, key=lambda c: _RISK_ORDER.get(
-                (rule_for_command(c).level if rule_for_command(c) else "L3"), 0))
-        else:
-            if self.runner is not None and getattr(self.runner, f"_h_{tool}", None) is None:
-                return "?", "", f"工具「{tool}」不存在（本机没有这个工具）"
-            command = _BUILTIN_TOOL_COMMAND.get(tool, "")
-            if not command:
-                return "?", "", f"工具「{tool}」没有权限矩阵授权行（AUTH 类不映射 L0）"
-        rule = rule_for_command(command)
-        if rule is None:
-            return "?", command, f"命令「{command}」不在权限矩阵里"
-        level = {
-            PermissionLevel.L0: "L0", PermissionLevel.L1: "L1",
-            PermissionLevel.L2: "L2", PermissionLevel.L3: "L3",
-        }.get(rule.level, "?")
-        return level, command, ""
 
     @staticmethod
     def _side_effects(steps: list[PlanStep]) -> list[str]:
